@@ -371,6 +371,17 @@ mix test --include integration
 docker-compose down
 ```
 
+## Publishing
+
+Commit the new `@version` in `mix.exs` and the release notes in `CHANGELOG.md`
+before pushing the matching `vX.Y.Z` tag. CI rejects a mismatched tag.
+Only a tag push can publish; a manual workflow run just verifies the build.
+
+After all checks pass, the `hex` GitHub environment supplies `HEX_API_KEY`
+for publishing the package and HexDocs. GitHub Release creation follows a
+successful Hex publish. If only that step fails, rerun the failed job rather
+than publishing to Hex again.
+
 ## Why the JSON API (and not gRPC)?
 
 Cloud Storage is a blob store: the dominant work is transferring object bytes,
