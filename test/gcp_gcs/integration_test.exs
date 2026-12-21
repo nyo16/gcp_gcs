@@ -128,7 +128,7 @@ defmodule GcpGcs.IntegrationTest do
     assert {:ok, _} = GcpGcs.upload_file(bucket, "big.bin", source)
     assert :ok = GcpGcs.download_to_file(bucket, "big.bin", dest)
     assert File.read!(dest) == payload
-    refute File.exists?(dest <> ".part")
+    assert Enum.sort(File.ls!(tmp_dir)) == ["download.bin", "upload.bin"]
   end
 
   test "stream upload from an enumerable", %{bucket: bucket} do

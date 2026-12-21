@@ -91,6 +91,27 @@ defmodule GcpGcs.ValidationTest do
       assert {:ok, _} = Validation.validate_source_objects([%{name: "a"}, %{"name" => "b"}])
     end
 
+    test "accepts exactly 32 sources but not 33 or an improper list" do
+      sources = List.duplicate("part", 32)
+      assert {:ok, ^sources} = Validation.validate_source_objects(sources)
+
+      for invalid <- [["extra" | sources], ["part" | :tail]] do
+        assert {:error, %Error{code: :validation_error}} =
+                 Validation.validate_source_objects(invalid)
+      end
+    end
+
+    test "checks object names in every source form" do
+      for name <- ["", ".", "..", "bad\nname", <<255>>, String.duplicate("a", 1025)],
+          source <- [name, %{name: name}, %{"name" => name}] do
+        assert {:error, %Error{code: :validation_error}} =
+                 Validation.validate_source_objects(["valid", source])
+      end
+
+      assert {:error, %Error{code: :validation_error}} =
+               Validation.validate_source_objects([%{"name" => ".", name: "valid"}])
+    end
+
     test "rejects empty lists and bad entries" do
       assert {:error, %Error{}} = Validation.validate_source_objects([])
       assert {:error, %Error{}} = Validation.validate_source_objects([%{bad: "x"}])

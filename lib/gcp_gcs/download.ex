@@ -17,6 +17,7 @@ defmodule GcpGcs.Download do
   alias GcpGcs.{Client, Error, Telemetry, Validation}
 
   @opts [:generation, :range]
+  @batch_bytes 1_048_576
 
   @doc """
   Downloads an object and returns its full contents as a binary.
@@ -30,7 +31,9 @@ defmodule GcpGcs.Download do
   - `:generation` — a specific object generation
   - `:range` — only these bytes: `first..last` or `{first, last}` (inclusive,
     0-based; `{first, nil}` reads to the end). Sent as `Range: bytes=first-last`;
-    a `206 Partial Content` response is a success.
+    the server must return `206 Partial Content` with a matching `Content-Range`.
+    An ignored or mismatched range returns `:protocol_error` before any body
+    bytes reach the caller.
   """
   @spec download(String.t(), String.t(), keyword()) :: {:ok, binary()} | {:error, Error.t()}
   def download(bucket, object, opts \\ []) do
@@ -40,8 +43,8 @@ defmodule GcpGcs.Download do
         _other, acc -> acc
       end
 
-      with {:ok, _} <- validate(bucket, object, opts),
-           {:ok, {_status, _headers, iodata}} <- stream_media(bucket, object, opts, [], reducer) do
+      with {:ok, request} <- media_request(bucket, object, opts),
+           {:ok, {_status, _headers, iodata}} <- stream_media(request, [], reducer) do
         {:ok, IO.iodata_to_binary(iodata)}
       end
     end)
@@ -50,10 +53,11 @@ defmodule GcpGcs.Download do
   @doc """
   Streams an object's contents to a local file at `path`, using constant memory.
 
-  The body is written to `path <> ".part"` and renamed to `path` only once the
-  download completes, so a partial file never appears at `path`. On any
-  error the `.part` file is removed. Write failures stop the download and
-  return `{:error, %GcpGcs.Error{code: :io_error}}`.
+  Each download writes to its own temporary file in the destination directory.
+  It checks the file size against `Content-Length` when present, then closes
+  the file before atomically renaming it to `path`. On error the temporary file
+  is removed, leaving any previous destination intact. File failures return
+  `{:error, %GcpGcs.Error{code: :io_error}}`.
 
   Takes the options of `download/3`. Returns `:ok`.
   """
@@ -64,69 +68,103 @@ defmodule GcpGcs.Download do
       :download_to_file,
       %{bucket: bucket, object: object, destination: path},
       fn ->
-        with {:ok, _} <- validate(bucket, object, opts) do
-          do_download_to_file(bucket, object, path, opts)
+        with {:ok, request} <- media_request(bucket, object, opts),
+             :ok <- validate_path(path) do
+          do_download_to_file(request, path)
         end
       end
     )
   end
 
-  defp do_download_to_file(bucket, object, path, opts) do
-    part = path <> ".part"
+  defp validate_path(path) do
+    if is_binary(path) and path != "" and not String.contains?(path, <<0>>),
+      do: :ok,
+      else: {:error, Error.new(:validation_error, "path must be a non-empty string without NUL")}
+  end
 
-    with {:ok, io} <- open_file(part) do
-      result =
-        try do
-          stream_media(bucket, object, opts, {io, :ok}, &write_chunk/2)
-        catch
-          kind, reason ->
-            _ = File.close(io)
-            :erlang.raise(kind, reason, __STACKTRACE__)
-        end
+  defp do_download_to_file(request, path) do
+    suffix = Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
+    part = Path.join(Path.dirname(path), ".gcp-gcs-#{suffix}.part")
 
-      result
-      |> closed(File.close(io))
-      |> finish_to_file(part, path)
+    case File.open(part, [:raw, :binary, :write, :exclusive]) do
+      {:ok, file} -> save_download(request, file, part, path)
+      {:error, reason} -> file_error(path, reason)
     end
   end
 
-  # Writes are buffered (delayed_write), so a write error can first surface
-  # when the file is closed: a download is only complete once that succeeds.
-  defp closed({:ok, {status, headers, {device, :ok}}}, {:error, reason}),
-    do: {:ok, {status, headers, {device, {:io_error, reason}}}}
+  # Only the owner of a successfully opened file may remove it. Check close
+  # even on a failed transfer, preserving the original failure in that case.
+  defp save_download(request, file, part, path) do
+    result = write_body(request, file)
+    closed = File.close(file)
 
-  defp closed(result, _close_result), do: result
+    with :ok <- result, :ok <- closed do
+      File.rename(part, path)
+    end
+  catch
+    kind, reason ->
+      _ = File.close(file)
+      _ = File.rm(part)
+      :erlang.raise(kind, reason, __STACKTRACE__)
+  else
+    :ok ->
+      :ok
 
-  # Accumulator is `{device, :ok | {:io_error, reason}}`; the first failed
-  # write stops reading the body.
-  defp write_chunk({:data, chunk}, {device, :ok}) do
-    case :file.write(device, chunk) do
-      :ok -> {device, :ok}
-      {:error, reason} -> {:halt, {device, {:io_error, reason}}}
+    {:error, reason} ->
+      _ = File.rm(part)
+      file_error(path, reason)
+  end
+
+  defp file_error(_path, %Error{} = error), do: {:error, error}
+
+  defp file_error(path, reason),
+    do: {:error, Error.new(:io_error, "could not save download at #{path}", reason)}
+
+  defp write_body(request, file) do
+    with {:ok, {_status, headers, acc}} <- stream_media(request, {file, [], 0}, &write_chunk/2),
+         :ok <- flush(acc) do
+      verify_length(file, headers)
     end
   end
 
-  defp write_chunk(_other, acc), do: acc
+  # Keep less than one batch between callbacks. Unlike delayed_write, every
+  # flush is synchronous and a failed write stops the response immediately.
+  defp write_chunk({:data, chunk}, {file, chunks, size}) when byte_size(chunk) > 0 do
+    batch = [chunks, chunk]
+    bytes = size + byte_size(chunk)
 
-  defp finish_to_file({:ok, {_status, _headers, {_device, :ok}}}, part, path) do
-    case File.rename(part, path) do
-      :ok ->
+    if bytes >= @batch_bytes do
+      case :file.write(file, batch) do
+        :ok -> {file, [], 0}
+        {:error, _} = error -> {:halt, error}
+      end
+    else
+      {file, batch, bytes}
+    end
+  end
+
+  defp write_chunk(_event, acc), do: acc
+
+  defp flush({:error, _} = error), do: error
+  defp flush({_file, [], 0}), do: :ok
+  defp flush({file, chunks, _size}), do: :file.write(file, chunks)
+
+  defp verify_length(file, headers) do
+    with {_, expected} <- List.keyfind(headers, "content-length", 0),
+         {:ok, size} <- :file.position(file, :eof) do
+      if Integer.parse(expected) == {size, ""} do
         :ok
-
-      {:error, reason} ->
-        _ = File.rm(part)
-        {:error, Error.new(:io_error, "could not move download into place at #{path}", reason)}
+      else
+        {:error,
+         Error.new(:io_error, "download size does not match Content-Length", %{
+           expected: expected,
+           actual: size
+         })}
+      end
+    else
+      nil -> :ok
+      {:error, _} = error -> error
     end
-  end
-
-  defp finish_to_file({:ok, {_status, _headers, {_device, {:io_error, reason}}}}, part, _path) do
-    _ = File.rm(part)
-    {:error, Error.new(:io_error, "could not write #{part}", reason)}
-  end
-
-  defp finish_to_file({:error, %Error{}} = error, part, _path) do
-    _ = File.rm(part)
-    error
   end
 
   @doc """
@@ -181,10 +219,9 @@ defmodule GcpGcs.Download do
 
   defp do_stream(bucket, object, acc, reducer, opts) do
     Telemetry.span(:download_stream, %{bucket: bucket, object: object}, fn ->
-      with {:ok, _} <- validate(bucket, object, opts),
+      with {:ok, request} <- media_request(bucket, object, opts),
            {:ok, _} <- Validation.validate_reducer(reducer),
-           {:ok, {_status, _headers, final_acc}} <-
-             stream_media(bucket, object, opts, acc, reducer) do
+           {:ok, {_status, _headers, final_acc}} <- stream_media(request, acc, reducer) do
         {:ok, final_acc}
       end
     end)
@@ -192,56 +229,33 @@ defmodule GcpGcs.Download do
 
   # Private
 
-  defp validate(bucket, object, opts) do
-    with {:ok, _} <- Validation.validate_opts(opts, @opts ++ Client.transport_keys()) do
-      Validation.validate_location(bucket, object)
+  defp media_request(bucket, object, opts) do
+    with {:ok, _} <- Validation.validate_opts(opts, @opts ++ Client.transport_keys()),
+         {:ok, _} <- Validation.validate_location(bucket, object),
+         {:ok, range_opts} <- range_opts(opts[:range]) do
+      query = [alt: "media", generation: opts[:generation]]
+      request_opts = [query: query] ++ range_opts ++ Client.transport_opts(opts)
+      {:ok, {Client.object_path(bucket, object), request_opts}}
     end
   end
 
-  defp stream_media(bucket, object, opts, acc, reducer) do
-    query = [alt: "media", generation: opts[:generation]]
+  defp stream_media({path, opts}, acc, reducer),
+    do: Client.stream(:get, path, opts, acc, reducer)
 
-    with {:ok, headers} <- range_headers(Keyword.get(opts, :range)) do
-      Client.stream(
-        :get,
-        Client.object_path(bucket, object),
-        [query: query, headers: headers] ++ Client.transport_opts(opts),
-        acc,
-        reducer
-      )
-    end
+  defp range_opts(nil), do: {:ok, []}
+  defp range_opts(first..last//1), do: range_opts({first, last})
+
+  defp range_opts({first, last} = range)
+       when is_integer(first) and first >= 0 and
+              (is_nil(last) or (is_integer(last) and last >= first)) do
+    {:ok, [range: range, headers: [{"range", "bytes=#{first}-#{last}"}]]}
   end
 
-  defp range_headers(nil), do: {:ok, []}
-
-  defp range_headers(first..last//1) when first >= 0 and last >= first,
-    do: {:ok, [{"range", "bytes=#{first}-#{last}"}]}
-
-  defp range_headers({first, nil}) when is_integer(first) and first >= 0,
-    do: {:ok, [{"range", "bytes=#{first}-"}]}
-
-  defp range_headers({first, last})
-       when is_integer(first) and is_integer(last) and first >= 0 and last >= first,
-       do: {:ok, [{"range", "bytes=#{first}-#{last}"}]}
-
-  defp range_headers(_range) do
+  defp range_opts(_range) do
     {:error,
      Error.new(
        :validation_error,
        ":range must be first..last or {first, last} with 0 <= first <= last"
      )}
-  end
-
-  # Raw and buffered: the reducer that writes runs in this process (which owns
-  # the raw file), and 1 MiB batches replace a file-server message and a
-  # write(2) per ~16 KiB body chunk.
-  defp open_file(path) do
-    case File.open(path, [:raw, :write, :binary, {:delayed_write, 1_048_576, 2_000}]) do
-      {:ok, io} ->
-        {:ok, io}
-
-      {:error, reason} ->
-        {:error, Error.new(:io_error, "could not open #{path} for writing", reason)}
-    end
   end
 end

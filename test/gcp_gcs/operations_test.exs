@@ -46,7 +46,7 @@ defmodule GcpGcs.OperationsTest do
     end
 
     @tag :tmp_dir
-    test "download_to_file/4 leaves neither the file nor .part on error", %{
+    test "download_to_file/4 leaves no temporary file on error", %{
       fake: fake,
       tmp_dir: tmp_dir
     } do
@@ -54,8 +54,147 @@ defmodule GcpGcs.OperationsTest do
       path = Path.join(tmp_dir, "out.bin")
 
       assert {:error, %Error{code: :not_found}} = GcpGcs.download_to_file(@bucket, "obj", path)
-      refute File.exists?(path)
-      refute File.exists?(path <> ".part")
+      assert File.ls!(tmp_dir) == []
+    end
+
+    @tag :tmp_dir
+    test "download_to_file/4 validates the range before opening a file", %{tmp_dir: tmp_dir} do
+      path = Path.join(tmp_dir, "missing/out.bin")
+
+      assert {:error, %Error{code: :validation_error}} =
+               GcpGcs.download_to_file(@bucket, "obj", path, range: {5, 1})
+    end
+
+    test "download_to_file/4 rejects invalid destinations before requesting the object" do
+      for path <- [nil, "", "invalid\0name"] do
+        assert {:error, %Error{code: :validation_error}} =
+                 GcpGcs.download_to_file(@bucket, "obj", path)
+      end
+    end
+
+    @tag :tmp_dir
+    test "concurrent downloads to one path each publish a complete file", %{
+      fake: fake,
+      tmp_dir: tmp_dir
+    } do
+      path = Path.join(tmp_dir, "out.bin")
+      File.write!(path, "original")
+      File.write!(path <> ".part", "unrelated")
+      owner = self()
+
+      FakeServer.expect_once(fake, "GET", "/storage/v1/b/#{@bucket}/o/slow", fn conn ->
+        send(owner, {:waiting, self()})
+
+        receive do
+          :finish -> Plug.Conn.resp(conn, 200, "slow")
+        end
+      end)
+
+      FakeServer.expect_once(fake, "GET", "/storage/v1/b/#{@bucket}/o/fast", fn conn ->
+        Plug.Conn.resp(conn, 200, "fast download")
+      end)
+
+      slow = Task.async(fn -> GcpGcs.download_to_file(@bucket, "slow", path) end)
+      assert_receive {:waiting, handler}, 5_000
+
+      try do
+        assert File.read!(path) == "original"
+        assert :ok = GcpGcs.download_to_file(@bucket, "fast", path)
+        assert File.read!(path) == "fast download"
+      after
+        send(handler, :finish)
+      end
+
+      assert :ok = Task.await(slow)
+      assert File.read!(path) == "slow"
+      assert File.read!(path <> ".part") == "unrelated"
+      assert Enum.sort(File.ls!(tmp_dir)) == ["out.bin", "out.bin.part"]
+    end
+
+    @tag :tmp_dir
+    test "download_to_file/4 removes its temporary file if the transport raises", %{
+      tmp_dir: tmp_dir
+    } do
+      path = Path.join(tmp_dir, "out.bin")
+      File.write!(path, "original")
+
+      assert_raise ArgumentError, fn ->
+        GcpGcs.download_to_file(@bucket, "obj", path, finch: __MODULE__.MissingFinch)
+      end
+
+      assert File.read!(path) == "original"
+      assert File.ls!(tmp_dir) == ["out.bin"]
+    end
+
+    @tag :tmp_dir
+    test "download_to_file/4 cleans up when the final rename fails", %{
+      fake: fake,
+      tmp_dir: tmp_dir
+    } do
+      path = Path.join(tmp_dir, "directory")
+      File.mkdir!(path)
+      FakeServer.expect_once(fake, &Plug.Conn.resp(&1, 200, "body"))
+
+      assert {:error, %Error{code: :io_error}} = GcpGcs.download_to_file(@bucket, "obj", path)
+      assert File.dir?(path)
+      assert File.ls!(tmp_dir) == ["directory"]
+    end
+
+    @tag :tmp_dir
+    test "a file whose size disagrees with Content-Length never replaces the destination", %{
+      fake: fake,
+      tmp_dir: tmp_dir
+    } do
+      path = Path.join(tmp_dir, "out.bin")
+      File.write!(path, "original")
+
+      FakeServer.expect_once(fake, fn conn ->
+        # Extend the open file beyond the response, without changing its write offset.
+        [part] = File.ls!(tmp_dir) -- ["out.bin"]
+        File.write!(Path.join(tmp_dir, part), "unexpected extra bytes")
+        Plug.Conn.resp(conn, 200, "body")
+      end)
+
+      assert {:error, %Error{code: :io_error}} = GcpGcs.download_to_file(@bucket, "obj", path)
+      assert File.read!(path) == "original"
+      assert File.ls!(tmp_dir) == ["out.bin"]
+    end
+
+    @tag :tmp_dir
+    test "download_to_file/4 writes empty, batch-aligned and trailing bytes in order", %{
+      fake: fake,
+      tmp_dir: tmp_dir
+    } do
+      batch = "head" <> :binary.copy(<<255>>, 1_048_576 - 4)
+      path = Path.join(tmp_dir, "out.bin")
+
+      for {object, body} <- [{"aligned", batch}, {"tail", batch <> "tail"}, {"empty", ""}] do
+        FakeServer.expect_once(fake, "GET", "/storage/v1/b/#{@bucket}/o/#{object}", fn conn ->
+          Plug.Conn.resp(conn, 200, body)
+        end)
+
+        assert :ok = GcpGcs.download_to_file(@bucket, object, path)
+        assert File.read!(path) == body
+      end
+
+      assert File.ls!(tmp_dir) == ["out.bin"]
+    end
+
+    @tag :tmp_dir
+    test "download_to_file/4 accepts chunked bodies with no Content-Length", %{
+      fake: fake,
+      tmp_dir: tmp_dir
+    } do
+      FakeServer.expect_once(fake, fn conn ->
+        conn = Plug.Conn.send_chunked(conn, 200)
+        {:ok, conn} = Plug.Conn.chunk(conn, "one")
+        {:ok, conn} = Plug.Conn.chunk(conn, "two")
+        conn
+      end)
+
+      path = Path.join(tmp_dir, "out.bin")
+      assert :ok = GcpGcs.download_to_file(@bucket, "obj", path)
+      assert File.read!(path) == "onetwo"
     end
 
     @tag :tmp_dir
@@ -114,7 +253,10 @@ defmodule GcpGcs.OperationsTest do
 
       FakeServer.expect(fake, "GET", "/storage/v1/b/#{@bucket}/o/obj", fn conn ->
         send(test_pid, {:range, Plug.Conn.get_req_header(conn, "range")})
-        Plug.Conn.resp(conn, 206, "cde")
+
+        conn
+        |> Plug.Conn.put_resp_header("content-range", "bytes 2-4/5")
+        |> Plug.Conn.resp(206, "cde")
       end)
 
       assert {:ok, "cde"} = GcpGcs.download(@bucket, "obj", range: 2..4)
@@ -127,6 +269,35 @@ defmodule GcpGcs.OperationsTest do
                GcpGcs.download(@bucket, "obj", range: {5, 1})
 
       refute_received {:range, _}
+    end
+
+    test ":range rejects ignored or inconsistent responses before calling the reducer", %{
+      fake: fake
+    } do
+      owner = self()
+
+      reducer = fn event, acc ->
+        send(owner, {:reduced, event})
+        acc
+      end
+
+      for {object, status, headers, body} <- [
+            {"ignored", 200, [], "abcde"},
+            {"missing", 206, [], "cde"},
+            {"offset", 206, [{"content-range", "bytes 1-3/5"}], "bcd"},
+            {"length", 206, [{"content-range", "bytes 2-4/5"}], "cd"}
+          ] do
+        FakeServer.expect_once(fake, "GET", "/storage/v1/b/#{@bucket}/o/#{object}", fn conn ->
+          conn
+          |> Plug.Conn.merge_resp_headers(headers)
+          |> Plug.Conn.resp(status, body)
+        end)
+
+        assert {:error, %Error{code: :protocol_error}} =
+                 GcpGcs.download_stream(@bucket, object, nil, reducer, range: {2, 4})
+
+        refute_received {:reduced, _}
+      end
     end
 
     test "a reducer returning {:halt, acc} stops reading the body", %{fake: fake} do
