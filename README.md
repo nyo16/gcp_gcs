@@ -27,7 +27,7 @@ token caching, and telemetry.
 ```elixir
 def deps do
   [
-    {:gcp_gcs, "~> 0.3.0"},
+    {:gcp_gcs, "~> 0.3.2"},
     {:goth, "~> 1.4"}  # optional, service-account auth
   ]
 end

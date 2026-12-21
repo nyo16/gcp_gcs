@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-21
+
 ### Fixed
 - Concurrent downloads to the same path now use independent temporary
   files. Failed writes, closes and incomplete downloads no longer publish
@@ -27,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   HTTP/1 even when HTTP/2 is enabled for metadata. Idle pools for other
   origins expire after 60 seconds.
 - HTTP error bodies are limited to 64 KiB for all operations.
+- The development-only gcloud fallback requires `/bin/sh` and
+  `/usr/bin/head -c` and accepts up to 64 KiB of combined output.
 
 ## [0.3.1] - 2026-10-21
 
