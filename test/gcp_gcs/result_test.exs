@@ -14,12 +14,29 @@ defmodule GcpGcs.ResultTest do
       assert page == %{items: [%{"name" => "a"}], next_page_token: "t"}
     end
 
-    test "missing keys and non-map bodies are an empty page" do
+    test "missing keys are an empty page" do
       assert {:ok, %{items: [], prefixes: [], next_page_token: nil}} =
                Result.list({:ok, %{}}, :objects)
 
-      assert {:ok, %{items: [], next_page_token: nil}} =
-               Result.list({:ok, "unexpected"}, :buckets)
+      assert {:ok, %{items: [], next_page_token: nil}} = Result.list({:ok, %{}}, :buckets)
+    end
+
+    test "malformed pages and tokens are protocol errors" do
+      for kind <- [:objects, :buckets],
+          body <- ["unexpected", nil, [], %{"items" => nil}, %{"items" => [1]}, %{"items" => %{}}] do
+        assert {:error, %Error{code: :protocol_error}} = Result.list({:ok, body}, kind)
+      end
+
+      for {key, value} <- [
+            {"prefixes", "p/"},
+            {"prefixes", [nil]},
+            {"nextPageToken", nil},
+            {"nextPageToken", ""},
+            {"nextPageToken", 42}
+          ] do
+        assert {:error, %Error{code: :protocol_error}} =
+                 Result.list({:ok, %{key => value}}, :objects)
+      end
     end
 
     test "passes errors through" do
@@ -37,6 +54,25 @@ defmodule GcpGcs.ResultTest do
   end
 
   describe "stream_pages/2" do
+    test "advances through empty pages without a page count limit" do
+      fetch = fn
+        "10000" -> {:ok, %{items: [:last], next_page_token: nil}}
+        token -> {:ok, %{items: [], next_page_token: to_string(String.to_integer(token) + 1)}}
+      end
+
+      assert Enum.to_list(Result.stream_pages("0", fetch)) == [:last]
+    end
+
+    test "stops a cycle longer than the initial checkpoint interval" do
+      fetch = fn token ->
+        next = rem(String.to_integer(token) + 1, 11)
+        {:ok, %{items: [token], next_page_token: to_string(next)}}
+      end
+
+      error = assert_raise Error, fn -> Enum.take(Result.stream_pages("0", fetch), 50) end
+      assert error.code == :protocol_error
+    end
+
     test "fetches pages lazily and raises a failed page's error" do
       test_pid = self()
 

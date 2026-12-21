@@ -70,6 +70,7 @@ defmodule GcpGcs.Object do
   def list(bucket, opts \\ []) do
     Telemetry.span(:list_objects, %{bucket: bucket, object: nil}, fn ->
       with {:ok, _} <- validate_opts(opts, @list_opts),
+           :ok <- Result.validate_page_token(opts[:page_token]),
            {:ok, _} <- Validation.validate_bucket(bucket) do
         query = [
           prefix: opts[:prefix],
@@ -82,9 +83,11 @@ defmodule GcpGcs.Object do
           fields: opts[:fields]
         ]
 
+        request_opts = [query: query, require_body: true] ++ Client.transport_opts(opts)
+
         :get
-        |> Client.request("/b/#{bucket}/o", [query: query] ++ Client.transport_opts(opts))
-        |> Result.list(:objects)
+        |> Client.request("/b/#{bucket}/o", request_opts)
+        |> Result.list(:objects, opts[:page_token])
       end
     end)
   end
@@ -238,7 +241,7 @@ defmodule GcpGcs.Object do
           Client.object_path(src_bucket, src_object) <>
             "/rewriteTo" <> Client.object_path(dst_bucket, dst_object)
 
-        rewrite_loop(path, attrs, opts, nil)
+        rewrite_loop(path, attrs, opts, {nil, nil, nil})
       end
     end)
   end
@@ -281,27 +284,57 @@ defmodule GcpGcs.Object do
   defp validate_opts(opts, keys),
     do: Validation.validate_opts(opts, keys ++ Client.transport_keys())
 
-  defp rewrite_loop(path, attrs, opts, token) do
+  defp rewrite_loop(path, attrs, opts, {token, bytes, cycle}) do
     query = [rewriteToken: token, maxBytesRewrittenPerCall: opts[:max_bytes_per_call]]
     request_opts = [query: query, body: {:json, attrs}] ++ Client.transport_opts(opts)
 
-    case Client.request(:post, path, request_opts) do
-      {:ok, %{"done" => true, "resource" => resource}} ->
-        {:ok, resource}
-
-      {:ok, %{"rewriteToken" => next}} when is_binary(next) ->
-        rewrite_loop(path, attrs, opts, next)
-
-      {:ok, %{"resource" => resource}} ->
-        {:ok, resource}
-
-      {:ok, other} ->
-        {:error, Error.new(:protocol_error, "unexpected rewrite response", other)}
-
-      {:error, %Error{}} = error ->
-        error
+    with {:ok, body} <- Client.request(:post, path, request_opts),
+         {:ok, total} <- rewrite_total(body, bytes),
+         {:continue, next} <- rewrite_result(body),
+         {:ok, cycle} <- rewrite_progress(token, next, bytes, total, cycle) do
+      rewrite_loop(path, attrs, opts, {next, total, cycle})
     end
   end
+
+  defp rewrite_result(%{"done" => true, "resource" => resource}) when is_map(resource),
+    do: {:ok, resource}
+
+  defp rewrite_result(%{"done" => false, "rewriteToken" => next}), do: {:continue, next}
+
+  defp rewrite_result(body),
+    do: {:error, Error.new(:protocol_error, "unexpected rewrite response", body)}
+
+  defp rewrite_total(%{"totalBytesRewritten" => value, "done" => done}, previous) do
+    total = parse_total(value)
+
+    cond do
+      not is_integer(total) or total < 0 or total > 0xFFFF_FFFF_FFFF_FFFF ->
+        {:error, Error.new(:protocol_error, "invalid totalBytesRewritten")}
+
+      previous == nil or total > previous or (done == true and total == previous) ->
+        {:ok, total}
+
+      true ->
+        {:error, Error.new(:protocol_error, "rewrite made no progress")}
+    end
+  end
+
+  defp rewrite_total(_, previous), do: {:ok, previous}
+
+  defp parse_total(value) when is_binary(value) and byte_size(value) <= 20 do
+    if Validation.digits?(value), do: String.to_integer(value)
+  end
+
+  defp parse_total(value), do: value
+
+  # GCS may reuse a token while the byte counter advances. Only track token
+  # cycles between increases in the reported byte count.
+  defp rewrite_progress(_token, next, previous, total, _cycle)
+       when total != previous and total > 0,
+       do: Result.advance_token(next, nil, nil)
+
+  defp rewrite_progress(token, next, _, _, cycle),
+    do: Result.advance_token(next, token, cycle)
 
   defp normalize_source(name) when is_binary(name), do: %{"name" => name}
   defp normalize_source(%{} = m), do: Map.new(m, fn {k, v} -> {to_string(k), v} end)
