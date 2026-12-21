@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Concurrent downloads to the same path now use independent temporary
+  files. Failed writes, closes and incomplete downloads no longer publish
+  the file. Range requests reject missing or mismatched partial responses.
+- Resumable uploads stop on repeated rewinds or premature completion.
+  Aligned streams finish without an extra empty request, and partially
+  acknowledged chunks no longer require copying the entire unsent input.
+- Malformed listings and stalled pagination or rewrite operations return
+  `:protocol_error` instead of truncating results or looping indefinitely.
+- Compose validates the 32-source limit and each source name before upload.
+  Invalid retry options fail before the request. Invalid `Retry-After`
+  delays fall back to normal backoff.
+- Rejected gcloud tokens are no longer served during refresh. CLI runs have
+  bounded output and a deadline even when the cache is unavailable.
+
+### Changed
+- Requires Finch 0.25 or later. The managed client keeps transfers on
+  HTTP/1 even when HTTP/2 is enabled for metadata. Idle pools for other
+  origins expire after 60 seconds.
+- HTTP error bodies are limited to 64 KiB for all operations.
+
 ## [0.3.1] - 2026-10-21
 
 ### Documentation

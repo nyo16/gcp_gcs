@@ -102,8 +102,11 @@ tuned with `chunk_size:` (rounded to a 256 KiB multiple).
 
 Resumable uploads survive transient failures (5xx, 429, dropped connections):
 they ask the session how much it persisted and resume from there.
-`upload_file/4` can resume from any offset; `upload_stream/4` holds at most
-one chunk and returns `:data_loss` if the server lost more. The final request
+`upload_file/4` can rewind to an earlier offset, but fails with
+`:protocol_error` if the server repeatedly loses progress. `upload_stream/4`
+keeps one chunk plus the current input element. It looks ahead to finalize
+the last full chunk without an extra request, and returns `:data_loss` if
+the server loses bytes that can no longer be replayed. The final request
 carries an MD5 `X-Goog-Hash` of the whole object, so GCS rejects corrupted
 uploads (`checksum: false` to disable). After a session exists, errors carry
 `details: %{session_uri: uri, cause: ...}` for manual resumption.
@@ -153,8 +156,14 @@ session for exactly that origin.
 {:ok, first_kib} = GcpGcs.download("my-bucket", "big.bin", range: 0..1023)
 ```
 
-`download_to_file/4` writes to `path <> ".part"` and renames it into place
-when complete, so a partial file never appears at `path`.
+A range requires a matching `206 Partial Content` response. If the server
+ignores the range (for example, during decompressive transcoding), the call
+returns `:protocol_error` without sending the full object to the reducer.
+
+`download_to_file/4` writes to a unique temporary file in the destination
+directory. It verifies the length when available and replaces the destination
+only after all writes and close succeed. Concurrent downloads never share a
+temporary file; the last successful rename wins.
 
 ## Listing a "directory"
 
@@ -202,9 +211,9 @@ statuses map to `:not_found`, `:already_exists`, `:permission_denied`,
 `:unauthenticated`, `:invalid_argument`, `:failed_precondition`,
 `:resource_exhausted`, `:unavailable`, …; client-side failures are
 `:validation_error` (nothing was sent), `:connection_error`,
-`:protocol_error` (the server broke the resumable/rewrite protocol),
-`:data_loss` and `:io_error`. The original decoded body / exception is
-preserved in `details`.
+`:protocol_error` (including malformed pages or stalled continuations),
+`:data_loss` and `:io_error`. `details` includes up to 64 KiB of an HTTP
+error response, decoded if it is valid JSON.
 
 ## Configuration
 
@@ -221,7 +230,7 @@ config :gcp_gcs, :goth, MyApp.Goth
 # Optional: tune the Finch pool (defaults: one shard of 50 connections)
 config :gcp_gcs, :finch, pool_size: 50, pool_count: 1
 
-# Optional: HTTP/2 (opt-in; default HTTP/1)
+# Optional: HTTP/2 for bodyless metadata requests (default HTTP/1)
 config :gcp_gcs, :finch, protocols: [:http2]
 
 # Optional: bring your own Finch instance
@@ -245,23 +254,27 @@ and must cover the peak number of concurrent transfers plus metadata calls;
 otherwise callers wait up to `:pool_timeout` and then get
 `:resource_exhausted`. Raise `pool_size` first: Finch picks a shard at random
 per request, so several shards start queueing while one pool of the same
-total size still has free connections. HTTP/2 multiplexes
-requests over fewer connections; it relies on the mint ≥ 1.11 / hpax ≥ 1.1
-fixes pulled in by finch ≥ 0.24.
+total size still has free connections.
+
+**HTTP/2:** the managed Finch pool uses HTTP/1 for uploads and downloads
+so slow consumers can apply backpressure. Opting into HTTP/2 adds a separate
+pool for bodyless metadata calls to the configured endpoint. Other origins
+use HTTP/1 pools that expire after 60 seconds idle. If you supply your own
+Finch instance, configure its transfer origins for HTTP/1.
 
 **TLS:** HTTPS connections verify the server certificate against the OS trust
 store, which Mint loads at connect time (CAStore's bundle if the OS store is
 missing and `castore` is a dependency). The store is loaded once at
 application start, so a host without one fails at boot. If you override
-`config :gcp_gcs, :ssl_opts`, point at a bundle with `cacertfile:` rather than
-embedding a decoded `cacerts:` list: the options are copied with the
-connection on every pool checkout, so a large list costs hundreds of
-microseconds per request.
+`config :gcp_gcs, :ssl_opts`, use `cacertfile:` to point at a custom bundle.
 
 Per call, every function accepts `:timeout`, `:pool_timeout`, `:retry`
 (`false` or overrides), `:finch`, `:goth` and `:base_url` (a per-call
 endpoint, which keeps authentication on). Metadata calls also accept
 `:request_timeout`, an overall deadline.
+`:retry` overrides must use a positive integer `:max_attempts` and non-negative
+integer `:base_delay` and `:max_delay` in milliseconds. Invalid per-call
+settings return `:validation_error` before sending a request.
 
 ### Development / test (emulator)
 
@@ -288,8 +301,9 @@ The endpoint is resolved once at application start.
    development. Tokens are cached until shortly before their real expiry and
    fetched once under concurrent demand. Disable with
    `config :gcp_gcs, :gcloud_fallback, false`; pin the binary with
-   `config :gcp_gcs, :gcloud_path, "/path/to/gcloud"`. A run that takes longer
-   than `config :gcp_gcs, :gcloud_timeout` (default 30 000 ms) is killed.
+   `config :gcp_gcs, :gcloud_path, "/path/to/gcloud"`. The fallback uses
+   `/bin/sh` and `/usr/bin/head`. Runs that exceed 64 KiB of combined output
+   or `config :gcp_gcs, :gcloud_timeout` (default 30 000 ms) are stopped.
 
 A `401` response to an authenticated request is retried once with a fresh
 token: the rejected gcloud token is replaced (once, however many requests were
