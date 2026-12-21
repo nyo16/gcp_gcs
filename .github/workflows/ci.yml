@@ -3,10 +3,11 @@ name: CI
 on:
   push:
     branches: [master]
+    tags: ["v*"]
   pull_request:
     branches: [master]
   schedule:
-    # Weekly run against the newest dependency versions allowed by mix.exs.
+    # Catch new advisories and dependency changes even between pushes.
     - cron: "0 6 * * 1"
   workflow_dispatch:
 
@@ -16,7 +17,7 @@ permissions:
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   MIX_ENV: test
-  # Single version used by lint/dialyzer; the test matrix covers the rest.
+  # Shared by lint, Dialyzer and publishing; tests cover the support matrix.
   ELIXIR_VERSION: "1.20"
   OTP_VERSION: "29"
 
@@ -42,7 +43,8 @@ jobs:
             _build/test
           key: ${{ runner.os }}-mix-${{ env.ELIXIR_VERSION }}-${{ env.OTP_VERSION }}-${{ hashFiles('mix.lock') }}
 
-      - run: mix deps.get
+      - run: mix deps.get --check-locked
+      - run: mix deps.unlock --check-unused
       - run: mix compile --warnings-as-errors
       - run: mix compile --no-optional-deps --warnings-as-errors --force
       - run: mix format --check-formatted
@@ -81,7 +83,7 @@ jobs:
             _build/test
           key: ${{ runner.os }}-mix-${{ matrix.elixir }}-${{ matrix.otp }}-${{ hashFiles('mix.lock') }}
 
-      - run: mix deps.get
+      - run: mix deps.get --check-locked
       - run: mix compile --warnings-as-errors
 
       - name: Start GCS emulator (fake-gcs-server)
@@ -129,12 +131,13 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-plt-${{ env.ELIXIR_VERSION }}-${{ env.OTP_VERSION }}-
 
-      - run: mix deps.get
+      - run: mix deps.get --check-locked
       - run: mix dialyzer
 
+  # Consumers resolve against mix.exs, not our lockfile. Don't restore a
+  # cached build here or skip this gate on release tags.
   latest-deps:
     name: Tests against latest deps
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -147,4 +150,88 @@ jobs:
           elixir-version: ${{ env.ELIXIR_VERSION }}
 
       - run: mix deps.unlock --all && mix deps.get
+      - run: mix compile --warnings-as-errors
       - run: mix test
+
+  package:
+    name: Hex package & docs
+    runs-on: ubuntu-22.04
+    env:
+      MIX_ENV: dev
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
+        with:
+          otp-version: ${{ env.OTP_VERSION }}
+          elixir-version: ${{ env.ELIXIR_VERSION }}
+
+      # Check the committed version before requesting deployment approval.
+      - name: Check release version against tag
+        if: github.ref_type == 'tag'
+        run: |
+          elixir -e '
+            Mix.start()
+            Mix.Project.in_project(:gcp_gcs, ".", fn _ ->
+              expected = "v" <> Mix.Project.config()[:version]
+              tag = System.fetch_env!("GITHUB_REF_NAME")
+              if tag != expected, do: Mix.raise("Expected tag #{expected} from mix.exs, got #{tag}")
+            end)'
+
+      - run: mix deps.get --check-locked
+      - run: mix docs --warnings-as-errors
+      - name: Compile the unpacked Hex archive without optional dependencies
+        env:
+          MIX_ENV: prod
+        run: |
+          mix hex.build --unpack --output "$RUNNER_TEMP/gcp_gcs"
+          cd "$RUNNER_TEMP/gcp_gcs"
+          mix deps.get --only prod
+          mix compile --no-optional-deps --warnings-as-errors
+
+  publish:
+    name: Publish to Hex
+    needs: [lint, test, dialyzer, latest-deps, package]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    environment: hex
+    env:
+      MIX_ENV: dev
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
+        with:
+          otp-version: ${{ env.OTP_VERSION }}
+          elixir-version: ${{ env.ELIXIR_VERSION }}
+
+      - run: mix deps.get --check-locked
+      - run: mix compile --warnings-as-errors
+      - name: Publish GcpGcs and HexDocs
+        env:
+          HEX_API_KEY: ${{ secrets.HEX_API_KEY }}
+        run: |
+          : "${HEX_API_KEY:?Set HEX_API_KEY in the hex environment}"
+          mix hex.publish --yes
+
+  github-release:
+    name: GitHub Release
+    needs: publish
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Create release for the published tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null; then
+            echo "Release $GITHUB_REF_NAME already exists"
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes
+          fi

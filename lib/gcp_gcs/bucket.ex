@@ -83,6 +83,7 @@ defmodule GcpGcs.Bucket do
   def list(project_id, opts \\ []) do
     Telemetry.span(:list_buckets, %{project_id: project_id, bucket: nil, object: nil}, fn ->
       with {:ok, _} <- validate_opts(opts, @list_opts),
+           :ok <- Result.validate_page_token(opts[:page_token]),
            {:ok, _} <- Validation.validate_project_id(project_id) do
         query = [
           project: project_id,
@@ -92,9 +93,11 @@ defmodule GcpGcs.Bucket do
           fields: opts[:fields]
         ]
 
+        request_opts = [query: query, require_body: true] ++ Client.transport_opts(opts)
+
         :get
-        |> Client.request("/b", [query: query] ++ Client.transport_opts(opts))
-        |> Result.list(:buckets)
+        |> Client.request("/b", request_opts)
+        |> Result.list(:buckets, opts[:page_token])
       end
     end)
   end

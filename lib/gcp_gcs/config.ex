@@ -33,7 +33,7 @@ defmodule GcpGcs.Config do
       config :gcp_gcs, :finch,
         pool_size: 50,          # connections per shard
         pool_count: 1,          # shards
-        protocols: [:http1]     # opt in to [:http2] explicitly
+        protocols: [:http1]     # optional [:http2] for bodyless metadata calls
 
       # Use your own Finch instance instead of the one GcpGcs starts:
       config :gcp_gcs, :start_finch, false
@@ -48,6 +48,12 @@ defmodule GcpGcs.Config do
   connections; add shards only if a single pool process becomes a
   bottleneck (well beyond 1,000 requests per second).
 
+  With HTTP/2 enabled, only bodyless metadata calls to the primary endpoint
+  use a separate multiplexed pool. Uploads and streamed responses use
+  HTTP/1 for flow control. Pools for other origins expire after 60 seconds
+  of inactivity. If supplying your own Finch, configure its transfer
+  origins for HTTP/1.
+
   ## TLS
 
   HTTPS pools use `verify: :verify_peer` with TLS 1.2/1.3. Mint loads the OS
@@ -60,10 +66,7 @@ defmodule GcpGcs.Config do
         verify: :verify_peer,
         cacertfile: "/etc/ssl/certs/ca-certificates.crt"
 
-  Prefer `:cacertfile` (or no CA option at all) over a decoded `:cacerts`
-  list: Finch keeps these options in every pool shard and copies them with
-  the connection on every checkout and checkin, so a large `:cacerts` list
-  adds hundreds of microseconds to each request.
+  Use `:cacertfile` to point at a custom CA bundle.
 
   ## Timeouts
 
@@ -85,7 +88,8 @@ defmodule GcpGcs.Config do
   Idempotent requests are retried on 408, 429, 5xx (500, 502, 503, 504) and
   connection errors (closed, timeout, refused) with exponential backoff and
   full jitter, honouring `Retry-After`. Pass `retry: false` (or a keyword list
-  overriding the settings above) per call.
+  overriding the settings above) per call. `:max_attempts` must be positive;
+  delays must be non-negative integers in milliseconds (up to 4_294_967_295).
 
   ## gcloud CLI fallback
 
@@ -145,8 +149,27 @@ defmodule GcpGcs.Config do
   # Retry settings: `max_attempts`, `base_delay` and `max_delay` (ms).
   @spec retry() :: keyword()
   def retry do
-    Keyword.merge(@default_retry, Application.get_env(:gcp_gcs, :retry, []))
+    overrides = Application.get_env(:gcp_gcs, :retry, [])
+
+    if valid_retry?(overrides) do
+      Keyword.merge(@default_retry, overrides)
+    else
+      Logger.warning("GcpGcs: invalid :retry configuration; using default retry settings")
+      @default_retry
+    end
   end
+
+  @doc false
+  @spec valid_retry?(term()) :: boolean()
+  def valid_retry?(settings) when is_list(settings) do
+    Enum.all?(settings, fn
+      {:max_attempts, n} -> is_integer(n) and n > 0
+      {key, ms} when key in [:base_delay, :max_delay] -> ms in 0..4_294_967_295
+      _ -> false
+    end)
+  end
+
+  def valid_retry?(_settings), do: false
 
   @doc false
   @spec gcloud_path() :: String.t()
@@ -210,7 +233,12 @@ defmodule GcpGcs.Config do
   # at runtime call it too.
   @spec refresh() :: map()
   def refresh do
-    endpoint = resolve_endpoint()
+    finch = Application.get_env(:gcp_gcs, :finch, [])
+
+    metadata_finch =
+      if start_finch?() and :http2 in Keyword.get(finch, :protocols, []), do: finch_name()
+
+    endpoint = Map.put(resolve_endpoint(), :metadata_finch, metadata_finch)
     :persistent_term.put(@endpoint_key, endpoint)
     endpoint
   end
@@ -304,30 +332,36 @@ defmodule GcpGcs.Config do
     finch = Application.get_env(:gcp_gcs, :finch, [])
     {scheme, host, port} = endpoint()
 
-    pool =
-      [
-        size: Keyword.get(finch, :pool_size, @default_pool_size),
-        count: Keyword.get(finch, :pool_count, 1)
-      ] ++ protocols(finch)
+    url = "#{scheme}://#{host}:#{port}"
 
-    # The :default entry covers origins other than the endpoint (e.g. a
-    # per-call base URL): it gets the same strict TLS settings, so an
-    # unmatched https origin never falls back to Finch's defaults. Finch drops
-    # TLS options for plain-http origins.
-    [
-      name: finch_name(),
-      pools: %{
-        :default => pool ++ conn_opts(:https),
-        "#{scheme}://#{host}:#{port}" => pool ++ conn_opts(scheme)
-      }
+    pool = [
+      protocols: [:http1],
+      size: Keyword.get(finch, :pool_size, @default_pool_size),
+      count: Keyword.get(finch, :pool_count, 1)
     ]
+
+    # The untagged transfer pool and all dynamic origins stay on HTTP/1.
+    # Finch drops TLS options for plaintext origins.
+    pools = %{
+      :default => [pool_max_idle_time: 60_000] ++ pool ++ conn_opts(:https),
+      url => pool ++ conn_opts(scheme)
+    }
+
+    pools =
+      if resolved().metadata_finch do
+        key = Finch.Pool.new(url, tag: :gcp_gcs_metadata)
+        Map.put(pools, key, Keyword.replace!(pools[url], :protocols, finch[:protocols]))
+      else
+        pools
+      end
+
+    [name: finch_name(), pools: pools]
   end
 
-  defp protocols(finch) do
-    case Keyword.fetch(finch, :protocols) do
-      {:ok, protocols} -> [protocols: protocols]
-      :error -> []
-    end
+  @doc false
+  @spec metadata_options(atom()) :: keyword()
+  def metadata_options(finch) do
+    if finch == resolved().metadata_finch, do: [pool_tag: :gcp_gcs_metadata], else: []
   end
 
   @doc false

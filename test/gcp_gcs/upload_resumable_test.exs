@@ -22,6 +22,8 @@ defmodule GcpGcs.UploadResumableTest do
 
   defp input(size), do: :crypto.strong_rand_bytes(size)
 
+  defp md5_header(data), do: {"x-goog-hash", "md5=" <> Base.encode64(:crypto.hash(:md5, data))}
+
   # Splits `data` into `size`-byte pieces (the last one may be shorter).
   defp split(data, size) when byte_size(data) > size do
     <<piece::binary-size(^size), rest::binary>> = data
@@ -29,6 +31,71 @@ defmodule GcpGcs.UploadResumableTest do
   end
 
   defp split(data, _size), do: [data]
+
+  test "invalid chunk sizes and checksum flags fail before session initiation" do
+    # With no handler registered, FakeServer fails the test on any request.
+    for opts <- [
+          [chunk_size: 0],
+          [chunk_size: -1],
+          [chunk_size: nil],
+          [chunk_size: 1.5],
+          [checksum: nil],
+          [checksum: :md5]
+        ] do
+      assert {:error, %Error{code: :validation_error}} =
+               Upload.upload_stream(@bucket, "object.bin", ["abc"], opts)
+
+      assert {:error, %Error{code: :validation_error}} =
+               Upload.upload_file(@bucket, "object.bin", __ENV__.file, opts)
+    end
+
+    assert {:error, %Error{code: :validation_error}} =
+             Upload.put_object(@bucket, "object.bin", "abc", attrs: %{}, checksum: "false")
+  end
+
+  describe "upload_file/4 progress" do
+    @describetag :tmp_dir
+
+    setup %{tmp_dir: tmp_dir} do
+      path = Path.join(tmp_dir, "payload.bin")
+      File.write!(path, input(2 * @chunk + 1))
+      {:ok, path: path}
+    end
+
+    test "replaying old offsets does not allow repeated rewinds", %{fake: fake, path: path} do
+      # Bound the script so a regression finishes rather than hanging the test.
+      FakeResumable.start(fake, fn
+        i, _req when i in [1, 3] -> :forget
+        _i, _req -> :all
+      end)
+
+      assert {:error,
+              %Error{
+                code: :protocol_error,
+                details: %{cause: %{offset: @chunk, persisted: 0}}
+              }} = Upload.upload_file(@bucket, "object.bin", path, chunk_size: @chunk)
+    end
+
+    test "a 200 on an intermediate PUT cannot complete a file", %{fake: fake, path: path} do
+      FakeResumable.start(fake, fn _i, _req -> {:status, 200} end)
+
+      assert {:error, %Error{code: :protocol_error}} =
+               Upload.upload_file(@bucket, "object.bin", path, chunk_size: @chunk)
+    end
+
+    test "a 201 on recovery cannot complete an intermediate PUT", %{fake: fake, path: path} do
+      FakeResumable.start(fake, fn
+        0, _req -> {:status, 503}
+        _i, _req -> {:status, 201}
+      end)
+
+      assert {:error, %Error{code: :protocol_error}} =
+               Upload.upload_file(@bucket, "object.bin", path,
+                 chunk_size: @chunk,
+                 retry: [base_delay: 0]
+               )
+    end
+  end
 
   describe "upload_stream/4 partial persistence" do
     test "a 308 persisting only part of a chunk resends from the persisted offset", %{
@@ -51,6 +118,29 @@ defmodule GcpGcs.UploadResumableTest do
       assert binary_part(second.body, 0, 16) == binary_part(data, 100, 16)
 
       assert FakeResumable.data(server) == data
+    end
+
+    test "partial acknowledgements cross from a residual into a large element", %{fake: fake} do
+      server =
+        FakeResumable.start(fake, fn
+          0, _req -> {:partial, 400}
+          1, _req -> {:partial, 800}
+          2, _req -> {:partial, 17}
+          _i, _req -> :all
+        end)
+
+      data = input(4 * @chunk + 37)
+      <<prefix::binary-size(1000), large::binary>> = data
+
+      assert {:ok, _} =
+               Upload.upload_stream(@bucket, "object.bin", [prefix, large], chunk_size: @chunk)
+
+      [_, second, third, fourth | _] = puts = FakeResumable.puts(server)
+      assert second.body == binary_part(data, 400, @chunk)
+      assert third.body == binary_part(data, 1200, @chunk)
+      assert fourth.body == binary_part(data, 1217, @chunk)
+      assert FakeResumable.data(server) == data
+      assert md5_header(data) in List.last(puts).headers
     end
 
     test "a 308 without Range on the first chunk resends the whole chunk", %{fake: fake} do
@@ -95,6 +185,52 @@ defmodule GcpGcs.UploadResumableTest do
   end
 
   describe "upload_stream/4 finalize" do
+    test "one full chunk with trailing empty elements is a single final PUT", %{fake: fake} do
+      server = FakeResumable.start(fake)
+      data = input(@chunk)
+      <<head::binary-size(7), tail::binary>> = data
+      {:monitors, before_upload} = Process.info(self(), :monitors)
+
+      # No helper is needed while the data still fits in one request.
+      enum =
+        Stream.map([head, tail, ""], fn part ->
+          assert {:monitors, ^before_upload} = Process.info(self(), :monitors)
+          part
+        end)
+
+      assert {:ok, _} = Upload.upload_stream(@bucket, "object.bin", enum, chunk_size: @chunk)
+
+      assert [put] = FakeResumable.puts(server)
+      assert put.content_range == "bytes 0-#{@chunk - 1}/#{@chunk}"
+      assert put.body == data
+      assert md5_header(data) in put.headers
+    end
+
+    test "an aligned stream carries its digest on the last nonempty PUT", %{fake: fake} do
+      server = FakeResumable.start(fake)
+      data = input(2 * @chunk)
+      [first, last] = split(data, @chunk)
+
+      assert {:ok, _} =
+               Upload.upload_stream(@bucket, "object.bin", [first, "", last], chunk_size: @chunk)
+
+      assert [sent, final] = FakeResumable.puts(server)
+      assert sent.content_range == "bytes 0-#{@chunk - 1}/*"
+      assert final.content_range == "bytes #{@chunk}-#{2 * @chunk - 1}/#{2 * @chunk}"
+      assert final.body == last
+      assert md5_header(data) in final.headers
+    end
+
+    test "an empty stream still sends a zero-length final PUT", %{fake: fake} do
+      server = FakeResumable.start(fake)
+
+      assert {:ok, _} = Upload.upload_stream(@bucket, "object.bin", [])
+      assert [put] = FakeResumable.puts(server)
+      assert put.content_range == "bytes */0"
+      assert put.body == ""
+      assert md5_header("") in put.headers
+    end
+
     test "a 308 on the final request resends the unsent tail", %{fake: fake} do
       server =
         FakeResumable.start(fake, fn
@@ -113,7 +249,7 @@ defmodule GcpGcs.UploadResumableTest do
       assert FakeResumable.data(server) == data
 
       # Both reach the total, so both carry the (once computed) digest.
-      md5 = {"x-goog-hash", "md5=" <> Base.encode64(:crypto.hash(:md5, data))}
+      md5 = md5_header(data)
       assert md5 in first.headers
       assert md5 in second.headers
     end
@@ -144,8 +280,7 @@ defmodule GcpGcs.UploadResumableTest do
       assert FakeResumable.data(server) == data
 
       # Hashing survives the failed PUT and the recovery.
-      md5 = "md5=" <> Base.encode64(:crypto.hash(:md5, data))
-      assert {"x-goog-hash", md5} in List.last(puts).headers
+      assert md5_header(data) in List.last(puts).headers
     end
 
     @tag :tmp_dir
@@ -194,10 +329,9 @@ defmodule GcpGcs.UploadResumableTest do
                Upload.upload_stream(@bucket, "object.bin", split(data, 1000), chunk_size: @chunk)
 
       [first, second, final] = FakeResumable.puts(server)
-      md5 = "md5=" <> Base.encode64(:crypto.hash(:md5, data))
       assert List.keyfind(first.headers, "x-goog-hash", 0) == nil
       assert List.keyfind(second.headers, "x-goog-hash", 0) == nil
-      assert {"x-goog-hash", md5} in final.headers
+      assert md5_header(data) in final.headers
     end
 
     test "resent bytes are hashed once", %{fake: fake} do
@@ -212,7 +346,7 @@ defmodule GcpGcs.UploadResumableTest do
       assert {:ok, _} = Upload.upload_stream(@bucket, "object.bin", [data], chunk_size: @chunk)
 
       final = server |> FakeResumable.puts() |> List.last()
-      assert {"x-goog-hash", "md5=" <> Base.encode64(:crypto.hash(:md5, data))} in final.headers
+      assert md5_header(data) in final.headers
     end
 
     @tag :tmp_dir
@@ -220,27 +354,33 @@ defmodule GcpGcs.UploadResumableTest do
       fake: fake,
       tmp_dir: tmp_dir
     } do
-      # The final PUT is answered with a 308 that forgets everything, so
-      # upload_file starts over from byte 0 with intermediate ranges.
+      # Replaying a full rewind can take many PUTs below the high-water mark.
+      chunks = 5
+
       server =
         FakeResumable.start(fake, fn
-          2, _req -> :forget
+          ^chunks, _req -> :forget
           _i, _req -> :all
         end)
 
-      data = input(2 * @chunk + 5)
+      data = input(chunks * @chunk + 5)
       path = Path.join(tmp_dir, "payload.bin")
       File.write!(path, data)
 
       assert {:ok, _} = Upload.upload_file(@bucket, "object.bin", path, chunk_size: @chunk)
 
-      [_, _, forgotten, reread | _] = puts = FakeResumable.puts(server)
-      assert forgotten.content_range == "bytes #{2 * @chunk}-#{2 * @chunk + 4}/#{byte_size(data)}"
+      puts = FakeResumable.puts(server)
+      [forgotten, reread | _] = Enum.drop(puts, chunks)
+
+      assert forgotten.content_range ==
+               "bytes #{chunks * @chunk}-#{byte_size(data) - 1}/#{byte_size(data)}"
+
       assert reread.content_range == "bytes 0-#{@chunk - 1}/#{byte_size(data)}"
       assert List.keyfind(reread.headers, "x-goog-hash", 0) == nil
 
-      md5 = "md5=" <> Base.encode64(:crypto.hash(:md5, data))
-      assert {"x-goog-hash", md5} in List.last(puts).headers
+      md5 = md5_header(data)
+      assert md5 in forgotten.headers
+      assert md5 in List.last(puts).headers
       assert FakeResumable.data(server) == data
     end
 
@@ -281,37 +421,29 @@ defmodule GcpGcs.UploadResumableTest do
 
     test "an upload whose hasher dies exits instead of hanging", %{fake: fake} do
       FakeResumable.start(fake)
-      test_pid = self()
 
       uploader =
         Task.async(fn ->
-          # Produced lazily, in the uploading process: by the second element
-          # the hasher exists (and has been handed the first chunk). It is
-          # the only plainly spawned process, besides the test process,
-          # monitoring the uploader.
+          {:monitors, before_upload} = Process.info(self(), :monitors)
+
+          # The extra byte forces an intermediate PUT. The uploader's
+          # monitor is installed synchronously by spawn_monitor.
           enum =
-            Stream.map([1, 2, 3], fn
+            Stream.map([1, 2], fn
+              1 ->
+                input(@chunk + 1)
+
               2 ->
-                {:monitored_by, pids} = Process.info(self(), :monitored_by)
-
-                hashers =
-                  for pid <- pids -- [test_pid],
-                      Process.info(pid, :initial_call) == {:initial_call, {:erlang, :apply, 2}},
-                      do: pid
-
-                send(test_pid, {:hashers, hashers})
-                Enum.each(hashers, &Process.exit(&1, :kill))
-                input(@chunk)
-
-              _ ->
-                input(@chunk)
+                {:monitors, now} = Process.info(self(), :monitors)
+                [{:process, hasher}] = now -- before_upload
+                Process.exit(hasher, :kill)
+                ""
             end)
 
           catch_exit(Upload.upload_stream(@bucket, "object.bin", enum, chunk_size: @chunk))
         end)
 
       assert {:ok, {:hasher_down, :killed}} = Task.yield(uploader, 5_000)
-      assert_received {:hashers, [_hasher]}
     end
 
     test "checksum: false sends no hash", %{fake: fake} do
@@ -343,6 +475,7 @@ defmodule GcpGcs.UploadResumableTest do
       assert JSON.decode!(body) == @attrs
       assert [put] = FakeResumable.puts(server)
       assert put.content_range == "bytes 0-3/4"
+      assert md5_header("data") in put.headers
       assert FakeResumable.data(server) == "data"
     end
 

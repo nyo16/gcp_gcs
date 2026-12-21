@@ -100,11 +100,16 @@ defmodule GcpGcs.AuthTest do
       assert {:ok, [{"authorization", "Bearer tok"}]} = Auth.request_headers()
     end
 
-    test "a non-zero exit is :unauthenticated with the exit status", %{bin: bin} do
-      fake_gcloud(bin, "ERROR: not logged in", 1)
+    test "a non-zero exit reports the status without logging CLI output", %{bin: bin} do
+      fake_gcloud(bin, "ERROR: private-account@example.test", 1)
 
-      assert {:error, %Error{code: :unauthenticated, details: {:gcloud_exit, 1}}} =
-               Auth.get_token()
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert {:error, %Error{code: :unauthenticated, details: {:gcloud_exit, 1}}} =
+                   Auth.get_token()
+        end)
+
+      refute log =~ "private-account"
     end
 
     test "a missing gcloud executable is :unauthenticated", %{bin: bin} do
@@ -128,11 +133,11 @@ defmodule GcpGcs.AuthTest do
     test "warning lines merged from stderr are skipped", %{bin: bin} do
       fake_gcloud(bin, """
       WARNING: Your active project does not match the quota project.
-      ya29.token-value_123
+      ya29.token-value_123~+/==
       Updates are available for some Google Cloud CLI components.\
       """)
 
-      assert {:ok, "Bearer ya29.token-value_123"} = Auth.get_token()
+      assert {:ok, "Bearer ya29.token-value_123~+/=="} = Auth.get_token()
     end
 
     test "JSON output is parsed, also around warning lines", %{bin: bin} do
@@ -140,6 +145,26 @@ defmodule GcpGcs.AuthTest do
       fake_gcloud(bin, "WARNING: something\n" <> gcloud_json("ya29.json", expiry))
 
       assert {:ok, "Bearer ya29.json"} = Auth.get_token()
+    end
+
+    test "malformed or unexpected JSON is not a bare bearer token", %{bin: bin} do
+      for output <- [
+            "{}",
+            ~s({"error":"unauthorized"}),
+            ~s({"token":null}),
+            ~s({"token":"{}"}),
+            ~s([{"token":"nested"}]),
+            "{\nnot-a-token\n}",
+            "null",
+            ~s("quoted")
+          ] do
+        Auth.clear_cache()
+        fake_gcloud(bin, output)
+
+        assert {:error,
+                %Error{code: :unauthenticated, message: "gcloud returned malformed output"}} =
+                 Auth.get_token()
+      end
     end
 
     test "the token is cached according to its real expiry", %{bin: bin, runs: runs} do
@@ -215,6 +240,31 @@ defmodule GcpGcs.AuthTest do
       |> Enum.sum()
     end
 
+    test "ordinary readers join a rejected token's refresh and a late 401 keeps the new token" do
+      assert {:ok, "Bearer old"} = Cache.fetch(fn -> {:ok, "Bearer old", 60_000} end)
+      parent = self()
+
+      refresh = fn ->
+        send(parent, {:refreshing, self()})
+
+        receive do
+          :release -> {:ok, "Bearer fresh", 60_000}
+        after
+          5_000 -> exit(:shutdown)
+        end
+      end
+
+      retry = Task.async(fn -> Cache.fetch(refresh, "Bearer old") end)
+      assert_receive {:refreshing, fetch}, 1_000
+      reader = Task.async(fn -> Auth.get_token() end)
+      wait_until(fn -> waiter_count(Cache) == 2 or not Process.alive?(reader.pid) end)
+      send(fetch, :release)
+
+      assert {:ok, "Bearer fresh"} = Task.await(retry)
+      assert {:ok, "Bearer fresh"} = Task.await(reader)
+      assert {:ok, "Bearer fresh"} = Cache.fetch(fn -> {:ok, "wrong", 0} end, "Bearer old")
+    end
+
     test "a crashing fetch answers every waiter with :unauthenticated, cached briefly" do
       calls = :counters.new(1, [])
 
@@ -283,6 +333,43 @@ defmodule GcpGcs.AuthTest do
       assert {:ok, "Bearer old"} = Task.await(before_clear, 10_000)
       assert {:ok, "Bearer new"} = Auth.get_token()
       assert runs(runs) == 2
+    end
+
+    test "oversized CLI output stops the whole process group and is cached as a failure", %{
+      bin: bin,
+      tmp_dir: tmp_dir
+    } do
+      sh_pid = Path.join(tmp_dir, "sh.pid")
+      child_pid = Path.join(tmp_dir, "child.pid")
+      path = Path.join(bin, "gcloud")
+
+      File.write!(path, """
+      #!/bin/sh
+      echo $$ > #{sh_quote(sh_pid)}
+      /bin/sleep 10 &
+      echo $! > #{sh_quote(child_pid)}
+      i=0
+      while [ "$i" -lt 128 ]; do
+        printf '%4096s' secret
+        printf '%4096s' secret >&2
+        i=$((i + 1))
+      done
+      wait
+      """)
+
+      File.chmod!(path, 0o755)
+      put_env_for_test(:gcp_gcs, :gcloud_timeout, 3_000)
+
+      assert {:error, %Error{code: :unauthenticated, details: :gcloud_output_too_large}} =
+               Auth.get_token()
+
+      for file <- [sh_pid, child_pid] do
+        os_pid = read_pid!(file)
+        wait_until(fn -> not os_alive?(os_pid) end)
+      end
+
+      fake_gcloud(bin, "tok")
+      assert {:error, %Error{details: :gcloud_output_too_large}} = Auth.get_token()
     end
 
     test "a gcloud run past :gcloud_timeout is killed with its children and fails fast", %{
@@ -368,6 +455,25 @@ defmodule GcpGcs.AuthTest do
       assert runs(runs) == 2
     end
 
+    test "an uncached fetch still kills gcloud at the deadline if its caller dies", %{
+      bin: bin,
+      tmp_dir: tmp_dir
+    } do
+      :ok = Supervisor.terminate_child(GcpGcs.Supervisor, Cache)
+      on_exit(fn -> {:ok, _} = Supervisor.restart_child(GcpGcs.Supervisor, Cache) end)
+
+      pid_file = Path.join(tmp_dir, "gcloud.pid")
+      path = Path.join(bin, "gcloud")
+      File.write!(path, "#!/bin/sh\necho $$ > #{sh_quote(pid_file)}\nexec /bin/sleep 10\n")
+      File.chmod!(path, 0o755)
+      put_env_for_test(:gcp_gcs, :gcloud_timeout, 1_000)
+
+      caller = Task.async(fn -> Auth.get_token() end)
+      os_pid = read_pid!(pid_file)
+      assert nil == Task.shutdown(caller, :brutal_kill)
+      wait_until(fn -> not os_alive?(os_pid) end)
+    end
+
     test "a fetch that can't start fails fast instead of crashing the cache", %{bin: bin} do
       fake_gcloud(bin, "tok")
       cache = Process.whereis(Cache)
@@ -382,6 +488,13 @@ defmodule GcpGcs.AuthTest do
                Auth.get_token()
 
       assert Process.whereis(Cache) == cache
+
+      :ok = Supervisor.terminate_child(GcpGcs.Supervisor, Cache)
+      on_exit(fn -> {:ok, _} = Supervisor.restart_child(GcpGcs.Supervisor, Cache) end)
+
+      assert {:error,
+              %Error{code: :unauthenticated, message: "access token fetch could not start"}} =
+               Auth.get_token()
     end
 
     test "a caller whose cache dies mid-wait gets :unauthenticated, not an exit", %{bin: bin} do
@@ -404,11 +517,15 @@ defmodule GcpGcs.AuthTest do
       assert {:ok, "Bearer tok"} = Auth.get_token()
       cache = Process.whereis(Cache)
 
-      send(cache, :junk)
-      send(cache, {make_ref(), :late_reply})
-      send(cache, {:DOWN, make_ref(), :process, self(), :normal})
-      _ = :sys.get_state(cache)
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          send(cache, :junk)
+          send(cache, {make_ref(), {:ok, "Bearer private-token", 60_000}})
+          send(cache, {:DOWN, make_ref(), :process, self(), :normal})
+          _ = :sys.get_state(cache)
+        end)
 
+      refute log =~ "private-token"
       assert Process.whereis(Cache) == cache
       assert [{:token, {:ok, "Bearer tok"}, _, _}] = :ets.lookup(Cache.table(), :token)
     end
@@ -722,6 +839,9 @@ defmodule GcpGcs.AuthTest do
         case Plug.Conn.get_req_header(conn, "authorization") do
           ["Bearer tok"] ->
             :counters.add(rejected, 1, 1)
+            # Ensure both requests are already in flight when the first 401
+            # evicts the token and later requests start joining the refresh.
+            wait_until(fn -> :counters.get(rejected, 1) >= 2 end)
             Plug.Conn.resp(conn, 401, "")
 
           ["Bearer fresh"] ->

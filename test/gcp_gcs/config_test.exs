@@ -95,8 +95,7 @@ defmodule GcpGcs.ConfigTest do
         transport_opts = pools[key][:conn_opts][:transport_opts]
 
         assert transport_opts[:verify] == :verify_peer
-        # Mint loads the OS trust store at connect time; a decoded list here
-        # would be copied with the connection on every pool checkout.
+        # Mint loads the OS trust store at connect time.
         refute Keyword.has_key?(transport_opts, :cacerts)
         refute Keyword.has_key?(transport_opts, :cacertfile)
       end
@@ -147,16 +146,19 @@ defmodule GcpGcs.ConfigTest do
       assert transport_opts[:verify] == :verify_peer
     end
 
-    test "pool size, count and protocols follow config, with one 50-connection shard by default" do
+    test "pool sizing applies to transfers even when metadata uses HTTP/2" do
       put_emulator(false)
       delete_env_for_test(:gcp_gcs, :finch)
       pool = Config.finch_opts()[:pools]["https://storage.googleapis.com:443"]
       assert {pool[:size], pool[:count]} == {50, 1}
-      refute Keyword.has_key?(pool, :protocols)
 
       put_env_for_test(:gcp_gcs, :finch, pool_size: 3, pool_count: 2, protocols: [:http2])
-      pool = Config.finch_opts()[:pools]["https://storage.googleapis.com:443"]
-      assert {pool[:size], pool[:count], pool[:protocols]} == {3, 2, [:http2]}
+      pools = Config.finch_opts()[:pools]
+      transfer = pools["https://storage.googleapis.com:443"]
+      assert {transfer[:size], transfer[:count]} == {3, 2}
+
+      for pool <- Map.values(pools),
+          do: assert(pool[:conn_opts][:transport_opts][:verify] == :verify_peer)
     end
 
     test "the Finch instance name is configurable" do
@@ -164,6 +166,14 @@ defmodule GcpGcs.ConfigTest do
       assert Config.finch_opts()[:name] == MyApp.Finch
       assert Config.finch_name() == MyApp.Finch
     end
+  end
+
+  @tag :capture_log
+  test "invalid application retry settings cannot create an unbounded retry loop" do
+    put_env_for_test(:gcp_gcs, :retry, max_attempts: nil, base_delay: -1)
+    policy = Config.retry()
+    assert is_integer(policy[:max_attempts]) and policy[:max_attempts] > 0
+    assert policy[:base_delay] >= 0
   end
 
   describe "emulator guard" do

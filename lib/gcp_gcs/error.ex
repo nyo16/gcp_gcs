@@ -12,7 +12,8 @@ defmodule GcpGcs.Error do
 
   - `code` — an atom categorizing the error (e.g. `:not_found`, `:validation_error`)
   - `message` — a human-readable description
-  - `details` — the original error term (decoded JSON body, exception, etc.)
+  - `details` — the error term (up to 64 KiB of an HTTP error body, decoded
+    when it is valid JSON; a transport exception; etc.)
   - `status` — the integer HTTP status code when applicable, `nil` otherwise
 
   ## Examples
@@ -42,8 +43,8 @@ defmodule GcpGcs.Error do
     * `:connection_error` — transport failure (refused, closed, timed out)
     * `:resource_exhausted` — also: no pooled connection within `:pool_timeout`
     * `:unauthenticated` — also: no usable credentials
-    * `:protocol_error` — the server's response broke the resumable-upload or
-      rewrite protocol (e.g. no `Location`, a malformed `Range`, no progress)
+    * `:protocol_error` — the server's response violated the upload, range,
+      listing or rewrite protocol (e.g. malformed data or no progress)
     * `:data_loss` — a resumable session lost bytes a stream can no longer resend
     * `:io_error` — a local file could not be read or written
   """

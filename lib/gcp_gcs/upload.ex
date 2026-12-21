@@ -114,7 +114,7 @@ defmodule GcpGcs.Upload do
 
   ## Options
   - `:content_type` — overrides the guessed content type
-  - `:chunk_size` — bytes per request (rounded to a 256 KiB multiple;
+  - `:chunk_size` — positive bytes per request (rounded to a 256 KiB multiple;
     default 8 MiB)
   - `:attrs` — Object resource metadata to set on the new object
   - `:predefined_acl` — e.g. `"publicRead"`
@@ -146,14 +146,14 @@ defmodule GcpGcs.Upload do
   the total size need not be known up front and memory stays bounded (about
   one chunk plus the largest element).
 
-  The enumerable is consumed in the calling process. With `checksum: true`
-  the MD5 is computed by a helper process that replies to the caller, so an
-  enumerable must not consume messages it doesn't own (e.g. a catch-all
-  `receive`).
+  The enumerable is consumed in the calling process. With `checksum: true`,
+  multi-chunk uploads compute the MD5 in a helper process that replies to the
+  caller, so an enumerable must not consume messages it doesn't own (e.g. a
+  catch-all `receive`).
 
   ## Options
   - `:content_type` — defaults to `"application/octet-stream"`
-  - `:chunk_size` — chunk size in bytes (rounded to a 256 KiB multiple)
+  - `:chunk_size` — positive chunk size in bytes (rounded to a 256 KiB multiple)
   - `:attrs` — Object resource metadata to set on the new object
   - `:predefined_acl` — e.g. `"publicRead"`
   - `:origin` — see `start_resumable_upload/3`
@@ -275,7 +275,7 @@ defmodule GcpGcs.Upload do
            {:ok, _} <- Validation.validate_binary(data, "data"),
            {:ok, offset} <- Validation.validate_non_neg_integer(opts[:offset], ":offset"),
            {:ok, total} <- Validation.validate_optional_non_neg_integer(opts[:total], ":total") do
-        put_session(session_uri, data, offset, total, opts, [])
+        put_session(session_uri, data, offset, total, Client.transport_opts(opts), [])
       end
     end)
   end
@@ -302,12 +302,16 @@ defmodule GcpGcs.Upload do
   @spec query_status(String.t(), non_neg_integer() | nil, keyword()) ::
           {:ok, map()} | {:resume, non_neg_integer()} | {:error, Error.t()}
   def query_status(session_uri, total, opts) do
-    put_session(session_uri, "", 0, total, opts, [{"content-length", "0"}])
+    do_query_status(session_uri, total, Client.transport_opts(opts))
+  end
+
+  defp do_query_status(session_uri, total, transport) do
+    put_session(session_uri, "", 0, total, transport, [{"content-length", "0"}])
   end
 
   # A session PUT. Not retried by the transport (a blind resend of a partly
-  # persisted chunk is wrong); `transfer/2` recovers via query_status/3.
-  defp put_session(session_uri, data, offset, total, opts, extra_headers) do
+  # persisted chunk is wrong); `recover/3` asks the session what it holds.
+  defp put_session(session_uri, data, offset, total, transport, extra_headers) do
     request_opts =
       [
         headers: [
@@ -317,7 +321,7 @@ defmodule GcpGcs.Upload do
         # The session URI is the credential: no bearer token on session PUTs.
         auth: false,
         expect: [200, 201, 308]
-      ] ++ Client.transport_opts(opts)
+      ] ++ transport
 
     case Client.exchange(:put, session_uri, request_opts) do
       {:ok, 308, headers, _body} ->
@@ -345,17 +349,14 @@ defmodule GcpGcs.Upload do
   # Private --------------------------------------------------------------------
 
   defp do_put_object(bucket, object, data, opts) do
-    with {:ok, _} <- Validation.validate_location(bucket, object),
-         {:ok, _} <- Validation.validate_binary(data, "data") do
-      query = [uploadType: "media", name: object, predefinedAcl: opts[:predefined_acl]]
-      ct = opts[:content_type] || @default_content_type
+    query = [uploadType: "media", name: object, predefinedAcl: opts[:predefined_acl]]
+    ct = opts[:content_type] || @default_content_type
 
-      Client.request(
-        :post,
-        "/b/#{bucket}/o",
-        [api: :upload, query: query, body: {:binary, data, ct}] ++ Client.transport_opts(opts)
-      )
-    end
+    Client.request(
+      :post,
+      "/b/#{bucket}/o",
+      [api: :upload, query: query, body: {:binary, data, ct}] ++ Client.transport_opts(opts)
+    )
   end
 
   # Metadata in `:attrs` (and a browser `:origin`) only apply through a
@@ -394,8 +395,22 @@ defmodule GcpGcs.Upload do
     end
   end
 
-  defp validate_opts(opts, keys),
-    do: Validation.validate_opts(opts, keys ++ Client.transport_keys())
+  defp validate_opts(opts, keys) do
+    with {:ok, _} <- Validation.validate_opts(opts, keys ++ Client.transport_keys()) do
+      size = Keyword.get(opts, :chunk_size, @default_chunk_size)
+
+      cond do
+        not is_integer(size) or size <= 0 ->
+          {:error, Error.new(:validation_error, ":chunk_size must be a positive integer")}
+
+        not is_boolean(Keyword.get(opts, :checksum, true)) ->
+          {:error, Error.new(:validation_error, ":checksum must be a boolean")}
+
+        true ->
+          {:ok, opts}
+      end
+    end
+  end
 
   defp validate_headers(opts) do
     with {:ok, _} <- Validation.validate_header_value(opts[:content_type], ":content_type") do
@@ -413,27 +428,29 @@ defmodule GcpGcs.Upload do
   # Resumable transfer engine ----------------------------------------------------
   #
   # State of one transfer into a session:
-  #   * `failures` — consecutive transient failures (reset on progress)
-  #   * `stalled?` — the previous 308 made no progress; one stall is
-  #     tolerated (e.g. a 308 without `Range` on the first chunk: nothing
-  #     persisted, resend it), a second consecutive one is an error
-  #   * `hash` — the integrity hash state (see "Integrity hash"), or nil
+  #   * `high_water` — most bytes the session has ever acknowledged
+  #   * `failures` — transient failures since advancing the high-water mark
+  #   * `stalled?` — a stall or rewind has already been tolerated
+  #   * `hash` — nil if disabled, a fresh tag until we know whether the
+  #     upload needs a helper, then the integrity hash state
 
-  # Runs `fun` with the state of a new transfer; the hasher never outlives it.
   defp with_transfer(session, opts, fun) do
+    tag = if Keyword.get(opts, :checksum, true), do: make_ref()
+
     t = %{
       session: session,
-      opts: opts,
+      transport: Client.transport_opts(opts),
       policy: Client.retry_policy(opts),
+      high_water: 0,
       failures: 0,
       stalled?: false,
-      hash: if(Keyword.get(opts, :checksum, true), do: start_hasher())
+      hash: tag
     }
 
     try do
       fun.(t)
     after
-      stop_hasher(t.hash)
+      if tag, do: stop_hasher(Process.delete(tag))
     end
   end
 
@@ -447,38 +464,48 @@ defmodule GcpGcs.Upload do
         do: finish_hash(t, offset, data),
         else: advance_hash(t, offset, data)
 
-    case put_session(t.session, data, offset, total, t.opts, hash_header(t, sent_end, total)) do
-      {:resume, persisted} -> {:resume, persisted, t}
-      {:ok, object} -> {:ok, object}
-      {:error, %Error{} = error} -> recover(t, total, error)
+    headers = hash_header(t, sent_end, total)
+    response = put_session(t.session, data, offset, total, t.transport, headers)
+
+    case recover(t, total, response) do
+      {:ok, _object} when sent_end != total ->
+        {:error, Error.new(:protocol_error, "resumable upload finished before final chunk")}
+
+      {:resume, next, _t} when next > sent_end ->
+        {:error, ahead_of_sent(next, sent_end)}
+
+      result ->
+        result
     end
   end
 
   # On a transient failure: back off, ask the session what it holds and resume
   # from there. A recovery is not a stall.
-  defp recover(t, total, error) do
+  defp recover(t, _total, {:resume, persisted}), do: {:resume, persisted, t}
+  defp recover(_t, _total, {:ok, _object} = done), do: done
+
+  defp recover(t, total, {:error, %Error{} = error}) do
     failures = t.failures + 1
 
     if t.policy && Client.retryable_error?(error) && failures < t.policy[:max_attempts] do
       Client.backoff(t.policy, failures)
       t = %{t | failures: failures, stalled?: false}
-
-      case query_status(t.session, total, t.opts) do
-        {:resume, persisted} -> {:resume, persisted, t}
-        {:ok, object} -> {:ok, object}
-        {:error, %Error{} = error} -> recover(t, total, error)
-      end
+      recover(t, total, do_query_status(t.session, total, t.transport))
     else
       {:error, error}
     end
   end
 
-  # Records a 308: progress resets the failure count; no progress twice in a
-  # row is an error rather than a resend loop.
+  # Replaying a file after a rewind can take any number of PUTs. Allow
+  # forward steps, but don't reset the stall or retry budget until the
+  # session acknowledges bytes it hasn't acknowledged before.
   defp note_progress(t, offset, persisted) do
     cond do
+      persisted > t.high_water ->
+        {:ok, %{t | high_water: persisted, failures: 0, stalled?: false}}
+
       persisted > offset ->
-        {:ok, %{t | failures: 0, stalled?: false}}
+        {:ok, t}
 
       t.stalled? ->
         {:error,
@@ -493,15 +520,13 @@ defmodule GcpGcs.Upload do
     end
   end
 
-  # Streams: full chunks are sent as intermediate PUTs (`/*`); the remainder
-  # is finalized with the known total. Only the current chunk can be resent.
+  # Hold back even a full chunk until we see another byte: at EOF that chunk
+  # carries the total and digest, with no need for a separate empty PUT.
   defp stream_to_session(t, enum, chunk) do
     result =
       Enum.reduce_while(enum, {:ok, t, 0, ""}, fn
         data, {:ok, t, offset, buf} when is_binary(data) ->
-          # With an empty buffer the element itself is chunked, so aligned
-          # chunks are sub-binaries of it rather than copies.
-          case flush_chunks(t, offset, prepend(buf, data), chunk) do
+          case flush_chunks(t, offset, buf, data, chunk) do
             {:ok, t, offset, rest} -> {:cont, {:ok, t, offset, rest}}
             {:error, %Error{}} = error -> {:halt, error}
           end
@@ -516,69 +541,60 @@ defmodule GcpGcs.Upload do
     end
   end
 
-  defp flush_chunks(t, offset, buf, chunk) when byte_size(buf) >= chunk do
-    <<piece::binary-size(^chunk), rest::binary>> = buf
+  defp flush_chunks(t, offset, buf, data, chunk) when byte_size(buf) + byte_size(data) <= chunk do
+    # Don't pin a large element by its last slice while fetching the next.
+    rest =
+      if buf == "" and :binary.referenced_byte_size(data) > chunk,
+        do: :binary.copy(data),
+        else: append(buf, data)
 
-    case send_range(t, offset, piece, nil) do
-      {:resume, next, t} ->
-        with {:ok, t} <- note_progress(t, offset, next),
-             {:ok, unsent} <- unsent_tail(piece, offset, next) do
-          flush_chunks(t, next, prepend(unsent, rest), chunk)
-        end
-
-      {:ok, _object} ->
-        {:error, Error.new(:protocol_error, "resumable upload finished before final chunk")}
-
-      {:error, %Error{}} = error ->
-        error
-    end
+    {:ok, t, offset, rest}
   end
 
-  defp flush_chunks(t, offset, buf, _chunk), do: {:ok, t, offset, buf}
+  # Only join the bytes needed for one PUT. On a partial 308, advance
+  # within the original two binaries rather than rebuilding their suffix.
+  defp flush_chunks(t, offset, buf, data, chunk) do
+    piece = append(buf, binary_part(data, 0, chunk - byte_size(buf)))
+
+    with {:resume, next, t} <- send_range(t, offset, piece, nil),
+         {:ok, t} <- stream_progress(t, offset, next) do
+      consumed = next - offset
+
+      if consumed < byte_size(buf) do
+        flush_chunks(t, next, drop_prefix(buf, consumed), data, chunk)
+      else
+        flush_chunks(t, next, "", drop_prefix(data, consumed - byte_size(buf)), chunk)
+      end
+    end
+  end
 
   defp finalize(t, offset, buf) do
     total = offset + byte_size(buf)
 
-    case send_range(t, offset, buf, total) do
-      {:ok, object} ->
-        {:ok, object}
-
-      {:resume, next, t} ->
-        with {:ok, t} <- note_progress(t, offset, next),
-             {:ok, unsent} <- unsent_tail(buf, offset, next) do
-          finalize(t, next, unsent)
-        end
-
-      {:error, %Error{}} = error ->
-        error
+    with {:resume, next, t} <- send_range(t, offset, buf, total),
+         {:ok, t} <- stream_progress(t, offset, next) do
+      finalize(t, next, drop_prefix(buf, next - offset))
     end
   end
 
-  # `sent` covered bytes `offset..offset + byte_size(sent) - 1`; the server
-  # reports it has persisted bytes `0..next - 1`. Returns the bytes of `sent`
-  # that still have to be (re)sent. Bytes before `offset` were already
-  # discarded (streams can't be rewound), so a server behind `offset` is data
-  # loss; a server ahead of what was sent is a protocol violation.
-  defp unsent_tail(sent, offset, next) do
-    sent_end = offset + byte_size(sent)
-
-    cond do
-      next < offset ->
-        {:error,
-         Error.new(
-           :data_loss,
-           "resumable session persisted #{next} bytes, but bytes from #{next} to #{offset} " <>
-             "were already discarded",
-           %{persisted: next, offset: offset}
-         )}
-
-      next > sent_end ->
-        {:error, ahead_of_sent(next, sent_end)}
-
-      true ->
-        {:ok, binary_part(sent, next - offset, sent_end - next)}
-    end
+  # Streams cannot reread bytes discarded before `offset`.
+  defp stream_progress(_t, offset, next) when next < offset do
+    {:error,
+     Error.new(
+       :data_loss,
+       "resumable session persisted #{next} bytes, but bytes from #{next} to #{offset} " <>
+         "were already discarded",
+       %{persisted: next, offset: offset}
+     )}
   end
+
+  defp stream_progress(t, offset, next), do: note_progress(t, offset, next)
+
+  defp drop_prefix(data, count), do: binary_part(data, count, byte_size(data) - count)
+
+  defp append("", data), do: data
+  defp append(buf, ""), do: buf
+  defp append(buf, data), do: buf <> data
 
   defp ahead_of_sent(next, sent_end) do
     Error.new(
@@ -587,9 +603,6 @@ defmodule GcpGcs.Upload do
       %{persisted: next, sent: sent_end}
     )
   end
-
-  defp prepend("", rest), do: rest
-  defp prepend(unsent, rest), do: unsent <> rest
 
   # Files: chunks are read with pread from wherever the session says it is,
   # so any persisted offset can be resumed from.
@@ -612,16 +625,10 @@ defmodule GcpGcs.Upload do
 
     with {:ok, data} <- pread(fd, path, offset, len),
          {:resume, next, t} <- send_range(t, offset, data, size),
-         :ok <- within_sent(next, offset + len),
          {:ok, t} <- note_progress(t, offset, next) do
       file_chunks(t, fd, path, next, size, chunk)
     end
   end
-
-  defp within_sent(next, sent_end) when next > sent_end,
-    do: {:error, ahead_of_sent(next, sent_end)}
-
-  defp within_sent(_next, _sent_end), do: :ok
 
   defp pread(fd, path, offset, len) do
     case :file.pread(fd, offset, len) do
@@ -641,11 +648,11 @@ defmodule GcpGcs.Upload do
 
   # Integrity hash -------------------------------------------------------------
   #
-  # MD5 runs at roughly network speed, so a per-transfer hasher process
-  # computes it while the caller sends. Each range's not-yet-hashed bytes are
-  # handed over just before its PUT (refc binaries: shared, not copied), and
-  # the hasher's acknowledgement is awaited only before the next range is
-  # handed over. Hashing a range therefore overlaps its PUT and the
+  # A single PUT needs its digest immediately, so the caller computes it.
+  # Only an intermediate PUT starts a helper to overlap MD5 with network I/O.
+  # New bytes are handed over just before each PUT (refc binaries: shared,
+  # not copied), and the hasher's acknowledgement is awaited only before
+  # the next range is handed over. Hashing a range overlaps its PUT and the
   # reading/buffering of the next one, while at most one range is queued.
   # Resent bytes are hashed once (`upto`). The final range is hashed before
   # it is sent because its request carries the digest.
@@ -656,13 +663,17 @@ defmodule GcpGcs.Upload do
   #
   # State: %{pid, mref, tag, upto, pending?, digest}.
 
-  defp start_hasher do
+  defp start_hasher(tag) do
     owner = self()
-    tag = make_ref()
     # In the caller, so an unavailable MD5 (e.g. a FIPS build) raises here.
     ctx = :crypto.hash_init(:md5)
     {pid, mref} = spawn_monitor(fn -> hasher_loop(owner, Process.monitor(owner), tag, ctx) end)
-    %{pid: pid, mref: mref, tag: tag, upto: 0, pending?: false, digest: nil}
+    hash = %{pid: pid, mref: mref, tag: tag, upto: 0, pending?: false, digest: nil}
+
+    # An enumerable can raise without returning the accumulator. Register the
+    # cleanup handle for with_transfer's `after`, isolated even for nested uploads.
+    Process.put(tag, hash)
+    hash
   end
 
   defp hasher_loop(owner, owner_ref, tag, ctx) do
@@ -711,6 +722,9 @@ defmodule GcpGcs.Upload do
   end
 
   # Hands the part of an intermediate range past `upto` to the hasher.
+  defp advance_hash(%{hash: tag} = t, offset, data) when is_reference(tag),
+    do: advance_hash(%{t | hash: start_hasher(tag)}, offset, data)
+
   defp advance_hash(%{hash: %{upto: upto} = hash} = t, offset, data)
        when offset <= upto and offset + byte_size(data) > upto do
     hash = await_hashed(hash)
@@ -722,6 +736,9 @@ defmodule GcpGcs.Upload do
 
   # The final range: hashes what is left and keeps the digest (a resent
   # final range reuses it).
+  defp finish_hash(%{hash: tag} = t, 0, data) when is_reference(tag),
+    do: %{t | hash: %{digest: :crypto.hash(:md5, data)}}
+
   defp finish_hash(%{hash: %{digest: nil, upto: upto} = hash} = t, offset, data)
        when offset <= upto and offset + byte_size(data) >= upto do
     %{pid: pid, mref: mref, tag: tag} = hash = await_hashed(hash)

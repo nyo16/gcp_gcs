@@ -34,7 +34,7 @@ defmodule GcpGcs.Client do
   @retry_statuses [408, 429, 500, 502, 503, 504]
   @retry_transport_reasons [:closed, :timeout, :econnrefused]
 
-  # Non-2xx stream bodies are buffered for the error; cap what we keep.
+  # Never buffer an entire error response, even for non-streaming calls.
   @max_error_body 64 * 1024
 
   @type method :: :get | :post | :put | :patch | :delete | :head
@@ -89,14 +89,20 @@ defmodule GcpGcs.Client do
   @spec exchange(method(), String.t(), keyword()) ::
           {:ok, non_neg_integer(), headers(), term()} | {:error, Error.t()}
   def exchange(method, path, opts \\ []) do
-    url = url(path, opts)
-    outcome = with_retries(method, opts, &exchange_attempt(method, url, opts, &1))
+    expect = Keyword.get(opts, :expect)
 
-    case outcome do
+    case perform(method, path, opts, {:buffer, expect}, []) do
       {:response, status, headers, body} ->
-        if expected?(status, Keyword.get(opts, :expect)),
-          do: {:ok, status, headers, decode_body(body)},
-          else: {:error, Error.from_response(status, decode_body(body))}
+        cond do
+          not expected?(status, expect) ->
+            response_error(status, body)
+
+          body == "" and Keyword.get(opts, :require_body, false) ->
+            {:error, Error.new(:protocol_error, "missing response body")}
+
+          true ->
+            {:ok, status, headers, decode_body(body)}
+        end
 
       {:transport_error, reason, _touched?} ->
         {:error, Error.from_transport(reason)}
@@ -123,16 +129,12 @@ defmodule GcpGcs.Client do
           {:ok, {non_neg_integer(), headers(), acc}} | {:error, Error.t()}
         when acc: term()
   def stream(method, path, opts, acc, reducer) when is_function(reducer, 2) do
-    url = url(path, opts)
-
-    outcome = with_retries(method, opts, &stream_attempt(method, url, opts, acc, reducer, &1))
-
-    case outcome do
+    case perform(method, path, opts, {:stream, opts[:range], reducer}, acc) do
       {:response, status, headers, user_acc} when status in 200..299 ->
         {:ok, {status, headers, user_acc}}
 
       {:response, status, _headers, body} ->
-        {:error, Error.from_response(status, decode_body(body))}
+        response_error(status, body)
 
       {:transport_error, reason, _touched?} ->
         {:error, Error.from_transport(reason)}
@@ -142,52 +144,60 @@ defmodule GcpGcs.Client do
     end
   end
 
-  # One attempt of exchange/3, as a retry outcome (see with_retries/3).
-  defp exchange_attempt(method, url, opts, stale_token) do
-    with {:ok, auth_headers} <- auth_headers(opts, stale_token) do
-      {body_iodata, body_headers} = encode_body(Keyword.get(opts, :body))
-      headers = auth_headers ++ body_headers ++ Keyword.get(opts, :headers, [])
-      request = Finch.build(method, url, headers, body_iodata)
+  # Encode once. Only authentication can change between attempts. The
+  # buffered path uses the same bounded error reader as streamed downloads.
+  defp perform(method, path, opts, mode, acc) do
+    finch = finch(opts)
+    {body, headers} = encode_body(opts[:body])
+    headers = headers ++ Keyword.get(opts, :headers, [])
+    {build_opts, timeouts} = transport(mode, body, finch, opts)
+    request = Finch.build(method, url(path, opts), headers, body, build_opts)
+    init = {:status, nil, [], acc}
+    step = &stream_step(&1, &2, mode)
 
-      request
-      |> checkout_safe(&Finch.request(&1, finch(opts), request_opts(opts)))
-      |> exchange_outcome()
-      |> tag_unauthorized(auth_headers)
-    end
+    with_retries(method, opts, fn stale_token ->
+      with {:ok, auth} <- auth_headers(opts, stale_token) do
+        request
+        |> authenticate(auth)
+        |> checkout_safe(&Finch.stream_while(&1, finch, init, step, timeouts))
+        |> stream_outcome()
+        |> tag_unauthorized(auth)
+      end
+    end)
   end
 
-  defp exchange_outcome({:ok, %Finch.Response{status: status, headers: headers, body: body}}),
+  defp authenticate(request, []), do: request
+  defp authenticate(request, headers), do: %{request | headers: headers ++ request.headers}
+
+  # Finch HTTP/2 sends response data to the caller's mailbox without
+  # backpressure, and uploads can block waiting for a flow-control window.
+  defp transport({:stream, _, _}, _, _, opts), do: {[], stream_opts(opts)}
+
+  defp transport({:buffer, _}, nil, finch, opts),
+    do: {Config.metadata_options(finch), request_opts(opts)}
+
+  defp transport({:buffer, _}, _, _, opts), do: {[], request_opts(opts)}
+
+  defp stream_outcome({:ok, {:stream, status, headers, acc}}),
+    do: {:response, status, headers, acc}
+
+  defp stream_outcome({:ok, {:buffer, status, headers, body}}),
+    do: {:response, status, headers, IO.iodata_to_binary(body)}
+
+  # Keep partial error bodies as iodata until retries are exhausted.
+  defp stream_outcome({:ok, {:error, status, headers, {body, _size}}}),
     do: {:response, status, headers, body}
 
-  defp exchange_outcome({:error, %Error{}} = error), do: error
-  defp exchange_outcome({:error, reason}), do: {:transport_error, reason, false}
+  defp stream_outcome({:ok, {:range, status, headers, {acc, 0}}}),
+    do: {:response, status, headers, acc}
 
-  # One attempt of stream/5, as a retry outcome. The payload of a 2xx is the
-  # user accumulator, otherwise the (capped) error body.
-  defp stream_attempt(method, url, opts, acc, reducer, stale_token) do
-    with {:ok, auth_headers} <- auth_headers(opts, stale_token) do
-      request = Finch.build(method, url, auth_headers ++ Keyword.get(opts, :headers, []))
-      # {phase, status, headers, user_acc, {error_chunks, error_bytes}}
-      init = {:status, nil, [], acc, {[], 0}}
-      step = &stream_step(&1, &2, reducer)
-
-      request
-      |> checkout_safe(&Finch.stream_while(&1, finch(opts), init, step, stream_opts(opts)))
-      |> stream_outcome()
-      |> tag_unauthorized(auth_headers)
-    end
-  end
-
-  defp stream_outcome({:ok, {:ok, status, headers, user_acc, _err}}),
-    do: {:response, status, headers, user_acc}
-
-  defp stream_outcome({:ok, {_phase, status, headers, _user_acc, {chunks, _size}}}),
-    do: {:response, status, headers, chunks |> Enum.reverse() |> IO.iodata_to_binary()}
+  defp stream_outcome({:ok, {:range, _, _, _}}), do: range_error()
+  defp stream_outcome({:ok, :invalid_range}), do: range_error()
 
   defp stream_outcome({:error, %Error{}} = error), do: error
 
-  defp stream_outcome({:error, reason, {phase, _, _, _, _}}),
-    do: {:transport_error, reason, phase == :ok}
+  defp stream_outcome({:error, reason, {phase, _, _, _}}),
+    do: {:transport_error, reason, phase in [:stream, :range]}
 
   # A 401 to a request that carried a bearer token: retry_loop/4 retries once,
   # telling the auth layer which token was rejected.
@@ -316,13 +326,16 @@ defmodule GcpGcs.Client do
   defp delay(_outcome, policy, n), do: jitter(policy, n)
 
   defp jitter(policy, n) do
-    cap = min(policy[:max_delay], policy[:base_delay] * Integer.pow(2, n - 1))
+    # Delays fit a 32-bit timer; larger exponents cannot increase the cap.
+    cap = min(policy[:max_delay], policy[:base_delay] * Integer.pow(2, min(n - 1, 32)))
     if cap > 0, do: :rand.uniform(cap + 1) - 1, else: 0
   end
 
   defp retry_after_ms(headers) do
     with {_, value} <- List.keyfind(headers, "retry-after", 0),
-         {seconds, ""} <- Integer.parse(String.trim(value)) do
+         <<first, _::binary>> = digits when first in ?0..?9 and byte_size(digits) <= 10 <-
+           String.trim(value),
+         {seconds, ""} <- Integer.parse(digits) do
       seconds * 1000
     else
       _ -> nil
@@ -354,7 +367,7 @@ defmodule GcpGcs.Client do
 
   # Finch *raises* when no pooled connection frees up within `:pool_timeout`:
   # its HTTP/1 pool turns NimblePool's checkout exit into a plain RuntimeError
-  # with this message (finch 0.24 `Finch.HTTP1.Pool.request/6`). Only that
+  # with this message (`Finch.HTTP1.Pool.request/6`). Only that
   # error becomes a tuple; anything else is a bug and keeps propagating.
   @checkout_timeout_message "Finch was unable to provide a connection within the timeout"
 
@@ -376,49 +389,107 @@ defmodule GcpGcs.Client do
 
   # Streaming internals --------------------------------------------------------
 
-  defp stream_step({:status, status}, {_, _, _headers, acc, err}, _reducer) do
-    {:cont, {phase(status), status, [], acc, err}}
+  # Decide how to consume the body only after the final status and headers
+  # arrive. Only the streaming phases have called an external reducer.
+  defp stream_step({:status, status}, {:status, _, _, acc}, _mode),
+    do: {:cont, {:status, status, [], acc}}
+
+  defp stream_step({:headers, _}, {:status, status, _, _} = state, _) when status in 100..199,
+    do: {:cont, state}
+
+  defp stream_step({:headers, headers}, {:status, status, _, _}, {:buffer, expect}) do
+    if expected?(status, expect),
+      do: {:cont, {:buffer, status, headers, []}},
+      else: error_body(status, headers)
   end
 
-  defp stream_step({:headers, headers}, {:ok, status, _, acc, err}, reducer) do
-    {instruction, acc} = reduce(reducer, {:headers, headers}, acc)
-    {instruction, {:ok, status, headers, acc, err}}
+  defp stream_step({:headers, headers}, {:status, status, _, acc}, {:stream, range, reducer})
+       when status in 200..299 do
+    case stream_length(status, headers, range) do
+      :error -> {:halt, :invalid_range}
+      length -> reduce(reducer, {:headers, headers}, acc, status, headers, length)
+    end
   end
 
-  defp stream_step({:headers, headers}, {:error, status, _, acc, err}, _reducer) do
-    {:cont, {:error, status, headers, acc, err}}
-  end
+  defp stream_step({:headers, headers}, {:status, status, _, _}, _),
+    do: error_body(status, headers)
 
-  defp stream_step({:data, data}, {:ok, status, headers, acc, err}, reducer) do
-    {instruction, acc} = reduce(reducer, {:data, data}, acc)
-    {instruction, {:ok, status, headers, acc, err}}
-  end
+  defp stream_step({:data, data}, {:buffer, status, headers, body}, _),
+    do: {:cont, {:buffer, status, headers, append(body, data)}}
 
-  defp stream_step({:data, data}, {:error, status, headers, acc, {chunks, size}}, _reducer) do
-    # Non-2xx: buffer the body (newest chunk first) for the error, up to
-    # @max_error_body bytes; then stop reading.
+  defp stream_step({:data, data}, {:error, status, headers, {body, size}}, _) do
     room = @max_error_body - size
 
     if byte_size(data) >= room do
-      {:halt,
-       {:error, status, headers, acc, {[binary_part(data, 0, room) | chunks], @max_error_body}}}
+      body = append(body, binary_part(data, 0, room))
+      {:halt, {:error, status, headers, {body, @max_error_body}}}
     else
-      {:cont, {:error, status, headers, acc, {[data | chunks], size + byte_size(data)}}}
+      {:cont, {:error, status, headers, {append(body, data), size + byte_size(data)}}}
     end
   end
 
-  defp stream_step(_trailers, state, _reducer), do: {:cont, state}
+  defp stream_step({:data, data}, {:stream, status, headers, acc}, {:stream, _, reducer}),
+    do: reduce(reducer, {:data, data}, acc, status, headers, :all)
 
-  defp reduce(reducer, event, acc) do
+  defp stream_step({:data, data}, {:range, status, headers, {acc, left}}, {:stream, _, reducer}) do
+    if byte_size(data) <= left,
+      do: reduce(reducer, {:data, data}, acc, status, headers, left - byte_size(data)),
+      else: {:halt, :invalid_range}
+  end
+
+  defp stream_step({:trailers, _}, state, _), do: {:cont, state}
+
+  defp error_body(status, headers), do: {:cont, {:error, status, headers, {[], 0}}}
+
+  defp append([], data), do: data
+  defp append(body, data), do: [body | data]
+
+  defp reduce(reducer, event, acc, status, headers, length) do
     case reducer.(event, acc) do
-      {:cont, acc} -> {:cont, acc}
-      {:halt, acc} -> {:halt, acc}
-      acc -> {:cont, acc}
+      {:halt, acc} -> {:halt, {:stream, status, headers, acc}}
+      {:cont, acc} -> continue(status, headers, acc, length)
+      acc -> continue(status, headers, acc, length)
     end
   end
 
-  defp phase(status) when status in 200..299, do: :ok
-  defp phase(_status), do: :error
+  defp continue(status, headers, acc, :all), do: {:cont, {:stream, status, headers, acc}}
+  defp continue(status, headers, acc, left), do: {:cont, {:range, status, headers, {acc, left}}}
+
+  @content_range ~r/\Abytes ([0-9]{1,20})-([0-9]{1,20})\/([0-9]{1,20}|\*)\z/i
+
+  defp stream_length(206, headers, {first, last}) do
+    with {_, value} <- List.keyfind(headers, "content-range", 0),
+         [start, stop, total] <- Regex.run(@content_range, value, capture: :all_but_first),
+         ^first <- String.to_integer(start),
+         actual when actual >= first <- String.to_integer(stop),
+         true <- matches_end?(actual, last, total),
+         length = actual - first + 1,
+         true <- valid_length?(headers, length) do
+      length
+    else
+      _ -> :error
+    end
+  end
+
+  defp stream_length(206, _, nil), do: :error
+  defp stream_length(_, _, nil), do: :all
+  defp stream_length(_, _, _range), do: :error
+
+  defp matches_end?(actual, last, "*"), do: last == nil or actual == last
+
+  defp matches_end?(actual, last, total) do
+    final = String.to_integer(total) - 1
+    actual == min(last || final, final)
+  end
+
+  defp valid_length?(headers, length) do
+    case List.keyfind(headers, "content-length", 0) do
+      nil -> true
+      {_, value} -> Integer.parse(value) == {length, ""}
+    end
+  end
+
+  defp range_error, do: {:error, Error.new(:protocol_error, "invalid partial content response")}
 
   # Request building -----------------------------------------------------------
 
@@ -474,6 +545,10 @@ defmodule GcpGcs.Client do
   end
 
   # Response interpretation ----------------------------------------------------
+
+  defp response_error(status, body) do
+    {:error, Error.from_response(status, decode_body(IO.iodata_to_binary(body)))}
+  end
 
   defp expected?(status, nil), do: status in 200..299
   defp expected?(status, expect), do: status in expect

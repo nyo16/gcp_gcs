@@ -90,6 +90,52 @@ defmodule GcpGcs.ClientTransportTest do
     end
   end
 
+  describe "pool selection" do
+    test "HTTP/2 metadata does not put uploads or downloads on an HTTP/2 stream", %{
+      fake: fake,
+      url: url
+    } do
+      put_env_for_test(:gcp_gcs, :finch_name, __MODULE__.TransferFinch)
+      put_env_for_test(:gcp_gcs, :finch, protocols: [:http2])
+      start_supervised!({Finch, Config.finch_opts()})
+      parent = self()
+
+      FakeServer.expect(fake, fn conn ->
+        send(parent, {conn.method, Plug.Conn.get_http_protocol(conn)})
+        {:ok, _, conn} = Plug.Conn.read_body(conn)
+        Plug.Conn.resp(conn, 200, "{}")
+      end)
+
+      assert {:ok, %{}} = Client.request(:get, url)
+      assert_receive {"GET", :"HTTP/2"}
+      assert {:ok, {200, _, _}} = Client.stream(:get, url, [], nil, fn _, acc -> acc end)
+      assert_receive {"GET", :"HTTP/1.1"}
+      assert {:ok, %{}} = Client.request(:put, url, body: {:binary, "data", "text/plain"})
+      assert_receive {"PUT", :"HTTP/1.1"}
+    end
+
+    test "idle origin pools go away, including pools with no connection", %{fake: fake, url: url} do
+      put_env_for_test(:gcp_gcs, :finch_name, __MODULE__.IdleFinch)
+      put_emulator_for_test(4443)
+      opts = Config.finch_opts()
+      # Exercise Finch's actual idle shutdown with a shorter clock.
+      assert is_integer(opts[:pools][:default][:pool_max_idle_time])
+      opts = put_in(opts, [:pools, :default, :pool_max_idle_time], 200)
+      start_supervised!({Finch, opts})
+
+      FakeServer.down(fake)
+
+      assert {:error, %GcpGcs.Error{code: :connection_error}} =
+               Client.request(:get, url, retry: false)
+
+      pool = Finch.Pool.new(url)
+      assert {:ok, pid} = Finch.find_pool(opts[:name], pool)
+      ref = Process.monitor(pid)
+      assert_receive {:DOWN, ^ref, :process, ^pid, _}, 2_000
+      assert :error = Finch.find_pool(opts[:name], pool)
+    end
+  end
+
   describe "HTTP error mapping" do
     test "a 503 with a non-JSON body is :unavailable with a generic message", %{
       fake: fake,
@@ -105,6 +151,34 @@ defmodule GcpGcs.ClientTransportTest do
                Client.request(:get, url, retry: false)
     end
 
+    test "metadata and upload errors stop at 64 KiB; successful pages are not truncated", %{
+      fake: fake,
+      url: url
+    } do
+      prefix = :binary.copy("x", 64 * 1024)
+      message = prefix <> "not kept"
+
+      FakeServer.expect(fake, fn conn ->
+        {:ok, _, conn} = Plug.Conn.read_body(conn)
+
+        if conn.request_path == "/page" do
+          Plug.Conn.resp(conn, 200, JSON.encode!(%{"name" => message}))
+        else
+          Plug.Conn.resp(conn, 400, message)
+        end
+      end)
+
+      assert {:error, %GcpGcs.Error{status: 400, details: ^prefix}} = Client.request(:get, url)
+
+      assert {:error, %GcpGcs.Error{status: 400, details: ^prefix}} =
+               Client.exchange(:put, url,
+                 body: {:binary, "data", "text/plain"},
+                 expect: [200, 201, 308]
+               )
+
+      assert {:ok, %{"name" => ^message}} = Client.request(:get, Config.base_url() <> "/page")
+    end
+
     test "a 429 is :resource_exhausted", %{fake: fake, url: url} do
       FakeServer.expect_once(fake, "GET", "/storage/v1/b/bucket", fn conn ->
         Plug.Conn.resp(conn, 429, ~s({"error":{"code":429,"message":"rate limited"}}))
@@ -112,6 +186,48 @@ defmodule GcpGcs.ClientTransportTest do
 
       assert {:error, %GcpGcs.Error{code: :resource_exhausted, message: "rate limited"}} =
                Client.request(:get, url, retry: false)
+    end
+  end
+
+  describe "ranged response length" do
+    test "open ranges and ranges clipped at EOF accept precisely the advertised bytes", %{
+      fake: fake
+    } do
+      FakeServer.expect(fake, fn conn ->
+        conn
+        |> Plug.Conn.put_resp_header("content-range", "bytes 2-4/5")
+        |> Plug.Conn.resp(206, "cde")
+      end)
+
+      for range <- [{2, nil}, 2..20] do
+        assert {:ok, "cde"} = GcpGcs.download("bucket", "o", range: range)
+      end
+    end
+
+    test "chunked partial responses cannot deliver excess bytes or silently end early", %{
+      fake: fake
+    } do
+      FakeServer.expect(fake, fn conn ->
+        body = if String.ends_with?(conn.request_path, "short"), do: "ab", else: "abcd"
+
+        conn =
+          conn
+          |> Plug.Conn.put_resp_header("content-range", "bytes 0-2/4")
+          |> Plug.Conn.send_chunked(206)
+
+        {:ok, conn} = Plug.Conn.chunk(conn, body)
+        conn
+      end)
+
+      for object <- ["short", "long"] do
+        assert {:error, %GcpGcs.Error{code: :protocol_error}} =
+                 GcpGcs.download("bucket", object, range: 0..2)
+      end
+
+      assert {:ok, :stopped} =
+               GcpGcs.download_stream("bucket", "short", nil, fn _, _ -> {:halt, :stopped} end,
+                 range: 0..2
+               )
     end
   end
 
@@ -156,6 +272,76 @@ defmodule GcpGcs.ClientTransportTest do
 
       assert {:ok, %{}} = Client.request(:get, url)
       assert :counters.get(calls, 1) == 2
+    end
+
+    test "malformed Retry-After values use backoff instead of crashing", %{fake: fake, url: url} do
+      calls =
+        scripted(fake, "GET", [
+          {429, [{"retry-after", "-1"}], ""},
+          {503, [{"retry-after", "oops"}], ""},
+          {200, [], "{}"}
+        ])
+
+      assert {:ok, %{}} = Client.request(:get, url, retry: [base_delay: 0])
+      assert :counters.get(calls, 1) == 3
+    end
+
+    test "invalid retry policies fail before contacting the server" do
+      for retry <- [
+            true,
+            :infinity,
+            [:oops],
+            [attempts: 2],
+            [max_attempts: nil],
+            [max_attempts: 0],
+            [base_delay: -1],
+            [max_delay: 1.5],
+            [max_delay: 4_294_967_296]
+          ] do
+        assert {:error, %GcpGcs.Error{code: :validation_error}} =
+                 GcpGcs.get_bucket("bucket", retry: retry)
+      end
+    end
+
+    test "an interrupted buffered response retries but a started reducer never replays", %{
+      fake: fake,
+      url: url
+    } do
+      test_pid = self()
+      count = :counters.new(1, [])
+
+      FakeServer.expect(fake, fn conn ->
+        :counters.add(count, 1, 1)
+
+        if :counters.get(count, 1) == 2 do
+          Plug.Conn.resp(conn, 200, ~s({"ok":true}))
+        else
+          conn = Plug.Conn.send_chunked(conn, 200)
+          {:ok, conn} = Plug.Conn.chunk(conn, "partial")
+          send(test_pid, {:waiting, self()})
+
+          receive do
+            :release -> conn
+          end
+        end
+      end)
+
+      assert {:ok, %{"ok" => true}} =
+               Client.request(:get, url, timeout: 100, retry: [max_attempts: 2])
+
+      assert_receive {:waiting, first}
+      send(first, :release)
+
+      assert {:error, %GcpGcs.Error{code: :connection_error}} =
+               Client.stream(:get, url, [timeout: 100], nil, fn event, acc ->
+                 send(test_pid, event)
+                 acc
+               end)
+
+      assert_received {:data, "partial"}
+      assert_receive {:waiting, second}
+      send(second, :release)
+      assert :counters.get(count, 1) == 3
     end
 
     test "a non-idempotent POST is not retried", %{fake: fake, url: url} do

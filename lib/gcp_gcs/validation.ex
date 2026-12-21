@@ -90,7 +90,17 @@ defmodule GcpGcs.Validation do
   def validate_opts(opts, allowed) when is_list(opts) do
     with true <- Keyword.keyword?(opts),
          {:ok, _} <- Keyword.validate(opts, allowed) do
-      {:ok, opts}
+      retry = Keyword.get(opts, :retry, false)
+
+      if retry == false or GcpGcs.Config.valid_retry?(retry) do
+        {:ok, opts}
+      else
+        {:error,
+         Error.new(
+           :validation_error,
+           "invalid :retry settings; expected false or retry options with positive :max_attempts and non-negative delays"
+         )}
+      end
     else
       false ->
         {:error, Error.new(:validation_error, "options must be a keyword list")}
@@ -218,27 +228,32 @@ defmodule GcpGcs.Validation do
     {:error, Error.new(:validation_error, "reducer must be a function of arity 2")}
   end
 
-  @spec validate_source_objects(term()) :: {:ok, [map()]} | {:error, Error.t()}
-  def validate_source_objects([_ | _] = sources) do
-    if Enum.all?(sources, &valid_source?/1) do
+  @spec validate_source_objects(term()) :: {:ok, [String.t() | map()]} | {:error, Error.t()}
+  def validate_source_objects(sources) do
+    if valid_sources?(sources, 0) do
       {:ok, sources}
     else
       {:error,
        Error.new(
          :validation_error,
-         "each source object must be a string name or a map with a :name (string) key"
+         "sources must be a list of 1 to 32 valid object names or maps with a name key"
        )}
     end
   end
 
-  def validate_source_objects(_) do
-    {:error, Error.new(:validation_error, "source objects must be a non-empty list")}
-  end
+  defp valid_sources?([], count), do: count > 0
 
-  defp valid_source?(name) when is_binary(name) and byte_size(name) > 0, do: true
-  defp valid_source?(%{name: name}) when is_binary(name) and byte_size(name) > 0, do: true
-  defp valid_source?(%{"name" => name}) when is_binary(name) and byte_size(name) > 0, do: true
-  defp valid_source?(_), do: false
+  defp valid_sources?([source | rest], count) when count < 32,
+    do: valid_source?(source) and valid_sources?(rest, count + 1)
+
+  defp valid_sources?(_, _), do: false
+
+  defp valid_source?(%{"name" => _, name: _}), do: false
+  defp valid_source?(%{name: name}), do: valid_source_name?(name)
+  defp valid_source?(%{"name" => name}), do: valid_source_name?(name)
+  defp valid_source?(name), do: valid_source_name?(name)
+
+  defp valid_source_name?(name), do: match?({:ok, _}, validate_object(name))
 
   # A resumable session URI is a bearer capability: it must point at the
   # upload API of the endpoint in use (`base_url`, e.g. the configured one),
