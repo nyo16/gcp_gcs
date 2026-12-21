@@ -76,9 +76,8 @@ defmodule GcpGcs.MixProject do
 
   defp deps do
     [
-      # >= 0.24: pulls Mint CVE fixes and Finch PR #397 (pool checkout timeout
-      # no longer crashes with CaseClauseError under mint 1.11).
-      {:finch, "~> 0.24"},
+      # Idle pools must expire even if the connection never opened (Finch #406).
+      {:finch, "~> 0.25"},
       {:telemetry, "~> 1.0"},
       {:goth, "~> 1.4", optional: true},
       # Local HTTP server for tests (test/support/fake_server.ex).
