@@ -21,9 +21,9 @@ defmodule GcpGcs.Auth.Cache do
   # credentials as they are after the clear.
   #
   # After a 401 the caller passes the token it sent as `stale`: a cached token
-  # with the same fingerprint then counts as a miss (both in the caller and
-  # in the server), so the token is replaced once, and a fresher token that
-  # another caller already fetched is returned as is. Only a SHA-256
+  # with the same fingerprint is evicted before refreshing, so ordinary
+  # readers join the refresh too. A fresher token that another caller
+  # already fetched is returned as is. Only a SHA-256
   # fingerprint of it is sent to this process, so the token never appears in
   # call messages or crash reports.
 
@@ -96,7 +96,7 @@ defmodule GcpGcs.Auth.Cache do
     :exit, {:noproc, _} ->
       # Cache not running: still serve the request, uncached.
       Logger.warning("GcpGcs: auth cache unavailable; token not cached")
-      to_result(fun.())
+      fetch_uncached(fun)
 
     :exit, {:timeout, _} ->
       {:error, Error.new(:unauthenticated, "timed out waiting for an access token")}
@@ -104,6 +104,18 @@ defmodule GcpGcs.Auth.Cache do
     :exit, _ ->
       # The cache stopped or crashed while this caller waited.
       {:error, Error.new(:unauthenticated, "access token cache unavailable")}
+  end
+
+  # The caller may disappear while gcloud is running. Its unlinked, supervised
+  # owner must still enforce the deadline and clean up the whole process group.
+  defp fetch_uncached(fun) do
+    with {:ok, task} <- fetch_task(fun) do
+      case Task.yield(task, fetch_timeout()) do
+        {:ok, fetched} -> to_result(fetched)
+        {:exit, _reason} -> fetch_crashed()
+        nil -> fetch_timed_out(task)
+      end
+    end
   end
 
   @impl true
@@ -116,7 +128,9 @@ defmodule GcpGcs.Auth.Cache do
 
   @impl true
   def handle_call({:fetch, fun, stale_fp}, from, state) do
-    case {lookup(stale_fp), state.current} do
+    if stale_fp, do: :ets.match_delete(@table, {@key, :_, :_, stale_fp})
+
+    case {lookup(nil), state.current} do
       {{:hit, result}, _} -> {:reply, result, state}
       {:miss, nil} -> start_fetch(fun, from, state)
       {:miss, ref} -> {:noreply, update_in(state.fetches[ref].waiters, &[from | &1])}
@@ -136,24 +150,31 @@ defmodule GcpGcs.Auth.Cache do
 
   def handle_info({:DOWN, ref, :process, _pid, _reason}, state)
       when is_map_key(state.fetches, ref) do
-    Logger.error("GcpGcs: access token fetch crashed")
-    finish(state, ref, {:error, Error.new(:unauthenticated, "access token fetch crashed")})
+    finish(state, ref, fetch_crashed())
   end
 
   def handle_info({:fetch_deadline, ref}, state) when is_map_key(state.fetches, ref) do
-    Logger.error("GcpGcs: access token fetch did not finish in time; stopped")
-    _ = Task.Supervisor.terminate_child(@task_supervisor, state.fetches[ref].pid)
-    Process.demonitor(ref, [:flush])
-    finish(state, ref, {:error, Error.new(:unauthenticated, "access token fetch timed out")})
+    finish(state, ref, fetch_timed_out(state.fetches[ref].task))
   end
 
-  # Late replies of stopped fetches, expired deadlines and anything else.
-  def handle_info(message, state) do
-    Logger.debug(fn -> "GcpGcs: auth cache ignored #{inspect(message, limit: 5)}" end)
-    {:noreply, state}
-  end
+  # A late reply can contain a bearer token. Never log it.
+  def handle_info(_message, state), do: {:noreply, state}
 
   defp start_fetch(fun, from, state) do
+    case fetch_task(fun) do
+      {:ok, task} ->
+        timer = Process.send_after(self(), {:fetch_deadline, task.ref}, fetch_timeout())
+        fetch = %{task: task, waiters: [from], timer: timer}
+        {:noreply, %{state | current: task.ref, fetches: Map.put(state.fetches, task.ref, fetch)}}
+
+      {:error, _} = error ->
+        {:reply, error, state}
+    end
+  end
+
+  defp fetch_timeout, do: Config.gcloud_timeout() + @deadline_margin_ms
+
+  defp fetch_task(fun) do
     # Fetch tasks trap exits to clean up when stopped (the gcloud runner
     # kills its OS process), which takes milliseconds; a fetch that ignores
     # the shutdown is killed after @fetch_shutdown_ms, so stopping one never
@@ -168,19 +189,22 @@ defmodule GcpGcs.Auth.Cache do
         shutdown: @fetch_shutdown_ms
       )
 
-    timer =
-      Process.send_after(
-        self(),
-        {:fetch_deadline, task.ref},
-        Config.gcloud_timeout() + @deadline_margin_ms
-      )
-
-    fetch = %{pid: task.pid, waiters: [from], timer: timer}
-    {:noreply, %{state | current: task.ref, fetches: Map.put(state.fetches, task.ref, fetch)}}
+    {:ok, task}
   catch
     # GcpGcs.TaskSupervisor is down (restarting): fail this caller, cache nothing.
     :exit, _ ->
-      {:reply, {:error, Error.new(:unauthenticated, "access token fetch could not start")}, state}
+      {:error, Error.new(:unauthenticated, "access token fetch could not start")}
+  end
+
+  defp fetch_crashed do
+    Logger.error("GcpGcs: access token fetch crashed")
+    {:error, Error.new(:unauthenticated, "access token fetch crashed")}
+  end
+
+  defp fetch_timed_out(task) do
+    Logger.error("GcpGcs: access token fetch did not finish in time; stopped")
+    _ = Task.shutdown(task, @fetch_shutdown_ms)
+    {:error, Error.new(:unauthenticated, "access token fetch timed out")}
   end
 
   defp finish(state, ref, fetched) do
